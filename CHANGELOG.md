@@ -1,3 +1,6 @@
+## 0.4.0
+- Virtualized category folder hierarchy with cached aggregate statistics and path filtering.
+
 ## 0.3.0
 - Expandable category folder selection, auto-detection and automatic preview refresh.
 - Empty explicit folder selections export no category files.

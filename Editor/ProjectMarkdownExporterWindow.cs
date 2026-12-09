@@ -4,6 +4,7 @@ using System.IO;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEditor;
+using UnityEditor.IMGUI.Controls;
 using UnityEngine;
 
 namespace UnityProjectDumper.Editor
@@ -21,6 +22,60 @@ namespace UnityProjectDumper.Editor
         private UnityEditor.Editor _inspector;
         private string _previewSettings;
         private int _page;
+        private readonly Dictionary<ProjectMarkdownExportGroup, FolderTree> _trees = new Dictionary<ProjectMarkdownExportGroup, FolderTree>();
+        private List<string> _filteredPaths;
+        private sealed class FolderTree : TreeView
+        {
+            private sealed class Node : TreeViewItem
+            {
+                public string Path;
+                public bool Included;
+                public int Count;
+                public long Bytes;
+                public Node(int id, int depth, string name, string path) : base(id, depth, name) { Path = path; }
+            }
+            private readonly Dictionary<string, Node> _nodes = new Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase);
+            private readonly Action<string> _remove;
+            private int _nextId = 1;
+            private Node _root;
+            public FolderTree(List<string> roots, ProjectMarkdownExporter.PreviewGroup preview, Action<string> remove) : base(new TreeViewState())
+            {
+                _remove = remove;
+                rowHeight = 21; showBorder = true; showAlternatingRowBackgrounds = true;
+                _root = new Node(0, -1, "Root", "");
+                foreach (var path in roots) GetNode(path).Included = true;
+                if (preview != null)
+                    foreach (var pair in preview.PathBytes)
+                    {
+                        string path = System.IO.Path.GetDirectoryName(pair.Key).Replace('\\', '/');
+                        while (!string.IsNullOrEmpty(path))
+                        {
+                            if (_nodes.TryGetValue(path, out var node)) { node.Count++; node.Bytes += pair.Value; }
+                            int slash = path.LastIndexOf('/'); path = slash < 0 ? "" : path.Substring(0, slash);
+                        }
+                    }
+                Reload();
+            }
+            private Node GetNode(string path)
+            {
+                if (_nodes.TryGetValue(path, out var node)) return node;
+                int slash = path.LastIndexOf('/');
+                var parent = slash < 0 ? _root : GetNode(path.Substring(0, slash));
+                node = new Node(_nextId++, parent.depth + 1, path.Substring(slash + 1), path);
+                _nodes.Add(path, node); parent.AddChild(node); return node;
+            }
+            protected override TreeViewItem BuildRoot() { return _root; }
+            protected override void RowGUI(RowGUIArgs args)
+            {
+                var node = (Node)args.item;
+                var rect = args.rowRect;
+                var label = rect; label.width = Mathf.Max(0, rect.width - 160);
+                label.xMin += GetContentIndent(node);
+                EditorGUI.LabelField(label, new GUIContent(node.displayName, node.Path));
+                EditorGUI.LabelField(new Rect(rect.xMax - 155, rect.y, 120, rect.height), node.Count + " / " + Size(node.Bytes), EditorStyles.miniLabel);
+                if (node.Included && GUI.Button(new Rect(rect.xMax - 30, rect.y, 28, rect.height), "×")) _remove(node.Path);
+            }
+        }
         private readonly HashSet<ProjectMarkdownExportGroup> _expanded = new HashSet<ProjectMarkdownExportGroup>();
         private bool _scanQueued;
         private static readonly string[] Profiles = { "Recommended", "Code only", "Full", "Custom" };
@@ -35,7 +90,7 @@ namespace UnityProjectDumper.Editor
         }
         private void OnEnable() { if (_settings == null) ApplyProfile(0); QueueScan(); }
         private void OnDisable() { EditorApplication.delayCall -= AutoScan; _scanQueued = false; }
-        private void QueueScan() { _preview = null; if (_scanQueued) return; _scanQueued = true; EditorApplication.delayCall += AutoScan; }
+        private void QueueScan() { _preview = null; _trees.Clear(); _filteredPaths = null; if (_scanQueued) return; _scanQueued = true; EditorApplication.delayCall += AutoScan; }
         private void AutoScan() { _scanQueued = false; if (this == null || _settings == null) return; if (_settings.Groups.Any(g => g != null && g.Enabled) || _settings.ExportAssetIndex) Scan(); Repaint(); }
         private void OnDestroy() { if (_inspector != null) DestroyImmediate(_inspector); if (_settings != null) DestroyImmediate(_settings); }
         private void ReplaceSettings(ProjectMarkdownExporterSettings value)
@@ -88,7 +143,7 @@ namespace UnityProjectDumper.Editor
                 _inspector.OnInspectorGUI();
                 if (EditorGUI.EndChangeCheck()) { _profile = 3; QueueScan(); }
             }
-            if (_preview != null && _previewSettings != JsonUtility.ToJson(_settings)) QueueScan();
+
             bool valid = _settings.Groups.Any(g => g != null && g.Enabled) || _settings.ExportAssetIndex;
             using (new EditorGUI.DisabledScope(!valid))
                 if (GUILayout.Button("Scan / Refresh Preview", GUILayout.Height(30))) Scan();
@@ -143,15 +198,15 @@ namespace UnityProjectDumper.Editor
                     if (GUILayout.Button("Auto-detect", GUILayout.Width(100))) { Detect(group); Changed(); }
                 }
                 if (group.RootFolders == null) group.RootFolders = new List<string>();
-                foreach (var root in group.RootFolders.ToArray())
+                if (!_trees.TryGetValue(group, out var tree))
                 {
-                    using (new EditorGUILayout.HorizontalScope())
+                    tree = new FolderTree(group.RootFolders, row, path =>
                     {
-                        EditorGUILayout.SelectableLabel(root, GUILayout.Height(EditorGUIUtility.singleLineHeight));
-                        if (row != null) { var matches = row.PathBytes.Where(p => Under(p.Key, root)).ToList(); GUILayout.Label(matches.Count + " / " + Size(matches.Sum(p => p.Value)), GUILayout.Width(115)); }
-                        if (GUILayout.Button("Remove", GUILayout.Width(65))) { group.RootFolders.Remove(root); group.ExplicitFolderSelection = true; Changed(); }
-                    }
+                        group.RootFolders.Remove(path); group.ExplicitFolderSelection = true; Changed();
+                    });
+                    _trees[group] = tree;
                 }
+                tree.OnGUI(GUILayoutUtility.GetRect(0, 230, GUILayout.ExpandWidth(true)));
                 if (GUILayout.Button("+ Add folder"))
                 {
                     string project = Path.GetFullPath(Path.Combine(Application.dataPath, "..")).Replace('\\','/').TrimEnd('/');
@@ -171,7 +226,7 @@ namespace UnityProjectDumper.Editor
         }
         private void Scan()
         {
-            try { EditorUtility.DisplayProgressBar("Project Dumper", "Scanning project files...", .5f); _preview = ProjectMarkdownExporter.Preview(_settings); _previewSettings = JsonUtility.ToJson(_settings); _page = 0; }
+            try { EditorUtility.DisplayProgressBar("Project Dumper", "Scanning project files...", .5f); _preview = ProjectMarkdownExporter.Preview(_settings); _previewSettings = JsonUtility.ToJson(_settings); _page = 0; _trees.Clear(); _filteredPaths = null; }
             catch (Exception e) { _preview = null; _lastLog = e.Message; Debug.LogException(e); }
             finally { EditorUtility.ClearProgressBar(); }
         }
@@ -192,8 +247,8 @@ namespace UnityProjectDumper.Editor
             _showPaths = EditorGUILayout.Foldout(_showPaths, "Inspect included paths", true);
             if (!_showPaths) return;
             string filter = EditorGUILayout.TextField("Filter paths", _filter);
-            if (filter != _filter) { _filter = filter; _page = 0; }
-            var paths = _preview.IndexedPaths.Where(p => p.IndexOf(_filter ?? "", StringComparison.OrdinalIgnoreCase) >= 0).ToList();
+            if (filter != _filter) { _filter = filter; _page = 0; _filteredPaths = null; }
+            var paths = _filteredPaths ?? (_filteredPaths = _preview.IndexedPaths.Where(p => p.IndexOf(_filter ?? "", StringComparison.OrdinalIgnoreCase) >= 0).ToList());
             int pages = Math.Max(1, (paths.Count + 49) / 50);
             _page = Mathf.Clamp(_page, 0, pages - 1);
             using (new EditorGUILayout.HorizontalScope())
