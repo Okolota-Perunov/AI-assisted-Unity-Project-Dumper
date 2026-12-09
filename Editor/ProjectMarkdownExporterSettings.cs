@@ -26,6 +26,8 @@ namespace UnityProjectDumper.Editor
         [Tooltip("Project-relative root folders. Examples: Assets, Packages, ProjectSettings. Empty means all supported roots.")]
         public List<string> RootFolders = new List<string>();
         [HideInInspector] public bool ExplicitFolderSelection;
+        [Tooltip("Excluded recursive folders. More specific included roots override exclusions.")]
+        public List<string> ExcludedFolders = new List<string>();
 
         [Tooltip("File extensions with dot, lower/upper case accepted. Empty means all extensions, but only text-safe files will be read.")]
         public List<string> Extensions = new List<string>();

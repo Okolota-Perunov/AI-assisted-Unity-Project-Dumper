@@ -1,3 +1,8 @@
+## 0.5.0
+- Deferred hierarchy edits; apply once to refresh preview.
+- Tri-state folder selection at every depth; recursive exclusions with more-specific inclusion overrides.
+- Cached folder statistics during edits.
+
 ## 0.4.1
 - Use typed IMGUI TreeView API on Unity 6.2 and newer; retain legacy API on older editors.
 

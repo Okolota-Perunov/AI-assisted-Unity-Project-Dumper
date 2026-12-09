@@ -186,6 +186,7 @@ namespace UnityProjectDumper.Editor
                     group.OutputFileName += ".md";
 
                 group.RootFolders = NormalizeList(group.RootFolders, false);
+                group.ExcludedFolders = NormalizeList(group.ExcludedFolders, false);
                 group.Extensions = NormalizeList(group.Extensions, true);
                 group.IncludePathContains = NormalizeList(group.IncludePathContains, false);
                 group.ExcludePathContains = NormalizeList(group.ExcludePathContains, false);
@@ -431,24 +432,22 @@ namespace UnityProjectDumper.Editor
             }
         }
 
+        internal static bool FolderIncluded(string path, ProjectMarkdownExportGroup group)
+        {
+            int best = -1;
+            bool included = !group.ExplicitFolderSelection && (group.RootFolders == null || group.RootFolders.Count == 0);
+            if (group.RootFolders != null)
+                foreach (var root in group.RootFolders)
+                    if (root.Length > best && IsUnderRoot(path, root)) { best = root.Length; included = true; }
+            if (group.ExcludedFolders != null)
+                foreach (var root in group.ExcludedFolders)
+                    if (root.Length >= best && IsUnderRoot(path, root)) { best = root.Length; included = false; }
+            return included;
+        }
+
         private static bool MatchesGroup(FileRecord file, ProjectMarkdownExportGroup group)
         {
-            if (group.ExplicitFolderSelection && (group.RootFolders == null || group.RootFolders.Count == 0)) return false;
-            if (group.RootFolders != null && group.RootFolders.Count > 0)
-            {
-                bool rootMatch = false;
-                foreach (string root in group.RootFolders)
-                {
-                    if (IsUnderRoot(file.RelativePath, root))
-                    {
-                        rootMatch = true;
-                        break;
-                    }
-                }
-
-                if (!rootMatch)
-                    return false;
-            }
+            if (!FolderIncluded(file.RelativePath, group)) return false;
 
             if (group.Extensions != null && group.Extensions.Count > 0)
             {

@@ -1,6 +1,6 @@
 {
   "name": "com.roman-gamedev.unity-project-dumper",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "displayName": "Unity Project Dumper",
   "description": "Editor-only Markdown and JSON project context exporter for AI-assisted Unity workflows.",
   "unity": "2022.3"

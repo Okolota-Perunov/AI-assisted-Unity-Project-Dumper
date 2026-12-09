@@ -31,6 +31,7 @@ namespace UnityProjectDumper.Editor
         private UnityEditor.Editor _inspector;
         private string _previewSettings;
         private int _page;
+        private bool _hierarchyDirty;
         private readonly Dictionary<ProjectMarkdownExportGroup, FolderTree> _trees = new Dictionary<ProjectMarkdownExportGroup, FolderTree>();
         private List<string> _filteredPaths;
         private sealed class FolderTree : FolderTreeBase
@@ -39,31 +40,67 @@ namespace UnityProjectDumper.Editor
             {
                 public string Path;
                 public bool Included;
+                public int DirectCount, TotalCount;
+                public long DirectBytes;
+                public bool Mixed;
                 public int Count;
                 public long Bytes;
                 public Node(int id, int depth, string name, string path) : base(id, depth, name) { Path = path; }
             }
             private readonly Dictionary<string, Node> _nodes = new Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase);
-            private readonly Action<string> _remove;
+            private readonly Action<string, bool> _toggle;
+            private readonly ProjectMarkdownExportGroup _group;
+            public int Count => _root.Count;
+            public long Bytes => _root.Bytes;
             private int _nextId = 1;
             private Node _root;
-            public FolderTree(List<string> roots, ProjectMarkdownExporter.PreviewGroup preview, Action<string> remove) : base(new FolderTreeState())
+            public FolderTree(ProjectMarkdownExportGroup group, ProjectMarkdownExporter.PreviewGroup preview, Action<string, bool> toggle) : base(new FolderTreeState())
             {
-                _remove = remove;
+                _group = group; _toggle = toggle;
                 rowHeight = 21; showBorder = true; showAlternatingRowBackgrounds = true;
                 _root = new Node(0, -1, "Root", "");
-                foreach (var path in roots) GetNode(path).Included = true;
+                foreach (var path in group.RootFolders) GetNode(path);
+                foreach (var path in group.ExcludedFolders ?? new List<string>()) GetNode(path);
                 if (preview != null)
                     foreach (var pair in preview.PathBytes)
                     {
                         string path = System.IO.Path.GetDirectoryName(pair.Key).Replace('\\', '/');
-                        while (!string.IsNullOrEmpty(path))
-                        {
-                            if (_nodes.TryGetValue(path, out var node)) { node.Count++; node.Bytes += pair.Value; }
-                            int slash = path.LastIndexOf('/'); path = slash < 0 ? "" : path.Substring(0, slash);
-                        }
+                        if (string.IsNullOrEmpty(path)) continue;
+                        var node = GetNode(path); node.DirectCount++; node.DirectBytes += pair.Value;
                     }
-                Reload();
+                UpdateCounts(); Reload();
+            }
+            public void RefreshSelected(ProjectMarkdownExporter.PreviewGroup preview)
+            {
+                if (preview == null) return;
+                foreach (var node in _nodes.Values)
+                    if (node.Included) { node.DirectCount = 0; node.DirectBytes = 0; }
+                foreach (var pair in preview.PathBytes)
+                {
+                    var path = System.IO.Path.GetDirectoryName(pair.Key).Replace('\\', '/');
+                    if (string.IsNullOrEmpty(path)) continue;
+                    var node = GetNode(path); node.DirectCount++; node.DirectBytes += pair.Value;
+                }
+                UpdateCounts(); Reload();
+            }
+            public void UpdateCounts()
+            {
+                var includes = new HashSet<string>(_group.RootFolders, StringComparer.OrdinalIgnoreCase);
+                var excludes = new HashSet<string>(_group.ExcludedFolders ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+                UpdateNode(_root, !_group.ExplicitFolderSelection && includes.Count == 0, includes, excludes);
+            }
+            private static void UpdateNode(Node node, bool inherited, HashSet<string> includes, HashSet<string> excludes)
+            {
+                bool on = excludes.Contains(node.Path) ? false : includes.Contains(node.Path) ? true : inherited;
+                node.Count = on ? node.DirectCount : 0; node.Bytes = on ? node.DirectBytes : 0;
+                node.TotalCount = node.DirectCount; node.Included = on; node.Mixed = false;
+                if (node.children != null)
+                    foreach (Node child in node.children)
+                    {
+                        UpdateNode(child, on, includes, excludes);
+                        node.Count += child.Count; node.Bytes += child.Bytes; node.TotalCount += child.TotalCount;
+                        if (child.Mixed || child.Included != on) node.Mixed = true;
+                    }
             }
             private Node GetNode(string path)
             {
@@ -80,9 +117,17 @@ namespace UnityProjectDumper.Editor
                 var rect = args.rowRect;
                 var label = rect; label.width = Mathf.Max(0, rect.width - 160);
                 label.xMin += GetContentIndent(node);
+                var toggleRect = new Rect(label.x, rect.y, 18, rect.height);
+                bool oldMixed = EditorGUI.showMixedValue;
+                EditorGUI.showMixedValue = node.Mixed;
+                EditorGUI.BeginChangeCheck();
+                bool selected = EditorGUI.Toggle(toggleRect, node.Included && !node.Mixed);
+                if (EditorGUI.EndChangeCheck()) { _toggle(node.Path, selected); UpdateCounts(); }
+                EditorGUI.showMixedValue = oldMixed;
+                label.xMin += 20;
                 EditorGUI.LabelField(label, new GUIContent(node.displayName, node.Path));
                 EditorGUI.LabelField(new Rect(rect.xMax - 155, rect.y, 120, rect.height), node.Count + " / " + Size(node.Bytes), EditorStyles.miniLabel);
-                if (node.Included && GUI.Button(new Rect(rect.xMax - 30, rect.y, 28, rect.height), "×")) _remove(node.Path);
+
             }
         }
         private readonly HashSet<ProjectMarkdownExportGroup> _expanded = new HashSet<ProjectMarkdownExportGroup>();
@@ -99,8 +144,8 @@ namespace UnityProjectDumper.Editor
         }
         private void OnEnable() { if (_settings == null) ApplyProfile(0); QueueScan(); }
         private void OnDisable() { EditorApplication.delayCall -= AutoScan; _scanQueued = false; }
-        private void QueueScan() { _preview = null; _trees.Clear(); _filteredPaths = null; if (_scanQueued) return; _scanQueued = true; EditorApplication.delayCall += AutoScan; }
-        private void AutoScan() { _scanQueued = false; if (this == null || _settings == null) return; if (_settings.Groups.Any(g => g != null && g.Enabled) || _settings.ExportAssetIndex) Scan(); Repaint(); }
+        private void QueueScan() { if (_hierarchyDirty) return; _preview = null; _trees.Clear(); _filteredPaths = null; if (_scanQueued) return; _scanQueued = true; EditorApplication.delayCall += AutoScan; }
+        private void AutoScan() { _scanQueued = false; if (this == null || _settings == null || _hierarchyDirty) return; if (_settings.Groups.Any(g => g != null && g.Enabled) || _settings.ExportAssetIndex) Scan(); Repaint(); }
         private void OnDestroy() { if (_inspector != null) DestroyImmediate(_inspector); if (_settings != null) DestroyImmediate(_settings); }
         private void ReplaceSettings(ProjectMarkdownExporterSettings value)
         {
@@ -108,6 +153,7 @@ namespace UnityProjectDumper.Editor
             _inspector = null;
             if (_settings != null) DestroyImmediate(_settings);
             _expanded.Clear();
+            _hierarchyDirty = false;
             _settings = value;
             _settings.hideFlags = HideFlags.HideAndDontSave;
             QueueScan();
@@ -145,7 +191,7 @@ namespace UnityProjectDumper.Editor
                 {
                     using (new EditorGUI.DisabledScope(_asset == null))
                         if (GUILayout.Button("Load copy")) { ReplaceSettings(Instantiate(_asset)); _profile = 3; }
-                    if (GUILayout.Button("Save as asset")) SaveProfile();
+                    using (new EditorGUI.DisabledScope(_hierarchyDirty)) if (GUILayout.Button("Save as asset")) SaveProfile();
                 }
                 UnityEditor.Editor.CreateCachedEditor(_settings, null, ref _inspector);
                 EditorGUI.BeginChangeCheck();
@@ -155,10 +201,11 @@ namespace UnityProjectDumper.Editor
 
             bool valid = _settings.Groups.Any(g => g != null && g.Enabled) || _settings.ExportAssetIndex;
             using (new EditorGUI.DisabledScope(!valid))
-                if (GUILayout.Button("Scan / Refresh Preview", GUILayout.Height(30))) Scan();
+                if (GUILayout.Button(_hierarchyDirty ? "Apply Hierarchy / Refresh Preview" : "Scan / Refresh Preview", GUILayout.Height(30))) Scan(_hierarchyDirty);
             if (!valid) EditorGUILayout.HelpBox("Select at least one group or the full asset index.", MessageType.Warning);
-            DrawPreview();
-            using (new EditorGUI.DisabledScope(!valid || _preview == null))
+            if (_hierarchyDirty) EditorGUILayout.HelpBox("Unapplied hierarchy changes. Apply once to refresh the export preview.", MessageType.Warning);
+            else DrawPreview();
+            using (new EditorGUI.DisabledScope(!valid || _preview == null || _hierarchyDirty))
                 if (GUILayout.Button("Export Project Context", GUILayout.Height(36))) RunExport();
             if (!string.IsNullOrEmpty(_lastOutputDirectory) && GUILayout.Button("Open last output folder"))
                 EditorUtility.RevealInFinder(_lastOutputDirectory);
@@ -178,11 +225,13 @@ namespace UnityProjectDumper.Editor
                 var defaults = ProjectMarkdownExporterSettings.CreateDefaultGroups().FirstOrDefault(g => g.OutputFileName == group.OutputFileName);
                 target.RootFolders = defaults == null ? new List<string>{"Assets", "Packages", "ProjectSettings"} : new List<string>(defaults.RootFolders);
                 target.ExplicitFolderSelection = false;
+                target.ExcludedFolders.Clear();
                 var result = ProjectMarkdownExporter.Preview(copy);
                 if (result.Warnings.Count > 0) { _lastLog = string.Join("\n", result.Warnings); return; }
                 // Direct parent folders preserve root-level files; overlapping roots are counted once by discovery.
                 group.RootFolders = result.Groups[0].Paths.Select(p => Path.GetDirectoryName(p).Replace('\\','/')).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(p => p).ToList();
                 group.ExplicitFolderSelection = true;
+                group.ExcludedFolders.Clear();
             }
             catch (Exception e) { _lastLog = e.Message; Debug.LogException(e); }
             finally { DestroyImmediate(copy); }
@@ -198,20 +247,20 @@ namespace UnityProjectDumper.Editor
                     if (enabled != group.Enabled) { group.Enabled = enabled; if (enabled && !group.ExplicitFolderSelection) Detect(group); Changed(); }
                     bool open = EditorGUILayout.Foldout(_expanded.Contains(group), group.DisplayName, true);
                     if (open) _expanded.Add(group); else _expanded.Remove(group);
-                    GUILayout.Label(!group.Enabled ? "Disabled" : row == null ? "Scanning / refresh" : row.Count + " files / " + Size(row.SourceBytes), GUILayout.Width(150));
+                    GUILayout.Label(!group.Enabled ? "Disabled" : _hierarchyDirty && _trees.TryGetValue(group, out var cached) ? cached.Count + " files / " + Size(cached.Bytes) : row == null ? "Scanning / refresh" : row.Count + " files / " + Size(row.SourceBytes), GUILayout.Width(150));
                 }
                 if (!_expanded.Contains(group)) return;
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     GUILayout.Label("Included folders (recursive)");
-                    if (GUILayout.Button("Auto-detect", GUILayout.Width(100))) { Detect(group); Changed(); }
+                    if (GUILayout.Button("Auto-detect", GUILayout.Width(100))) { Detect(group); _trees.Remove(group); _hierarchyDirty = true; _profile = 3; }
                 }
                 if (group.RootFolders == null) group.RootFolders = new List<string>();
                 if (!_trees.TryGetValue(group, out var tree))
                 {
-                    tree = new FolderTree(group.RootFolders, row, path =>
+                    tree = new FolderTree(group, row, (path, include) =>
                     {
-                        group.RootFolders.Remove(path); group.ExplicitFolderSelection = true; Changed();
+                        SetFolder(group, path, include);
                     });
                     _trees[group] = tree;
                 }
@@ -225,17 +274,30 @@ namespace UnityProjectDumper.Editor
                         selected = Path.GetFullPath(selected).Replace('\\','/').TrimEnd('/');
                         string relative = Under(selected, project) && selected.Length > project.Length ? selected.Substring(project.Length + 1) : "";
                         if (!new[]{"Assets", "Packages", "ProjectSettings"}.Any(r => Under(relative,r))) EditorUtility.DisplayDialog("Invalid folder", "Select a folder inside Assets, Packages or ProjectSettings.", "OK");
-                        else if (!group.RootFolders.Any(r => Under(relative,r))) { group.RootFolders.RemoveAll(r => Under(r,relative)); group.RootFolders.Add(relative); group.ExplicitFolderSelection = true; Changed(); }
-                        else EditorUtility.DisplayDialog("Already included", "An existing recursive folder already includes this location.", "OK");
+                        else { SetFolder(group, relative, true); _trees.Remove(group); }
+
                     }
                 }
                 if (group.RootFolders.Count == 0) EditorGUILayout.HelpBox(group.ExplicitFolderSelection ? "No folders selected: this category exports no files." : "All supported roots (advanced profile).", MessageType.Info);
-                EditorGUILayout.LabelField("Overlapping folders are counted once in category totals.", EditorStyles.miniLabel);
+                EditorGUILayout.LabelField("Selected (cached; new folders require Apply): " + tree.Count + " files / " + Size(tree.Bytes), EditorStyles.miniLabel);
+                using (new EditorGUI.DisabledScope(!_hierarchyDirty))
+                    if (GUILayout.Button("Apply Hierarchy")) Scan(true);
             }
         }
-        private void Scan()
+        private void SetFolder(ProjectMarkdownExportGroup group, string path, bool include)
         {
-            try { EditorUtility.DisplayProgressBar("Project Dumper", "Scanning project files...", .5f); _preview = ProjectMarkdownExporter.Preview(_settings); _previewSettings = JsonUtility.ToJson(_settings); _page = 0; _trees.Clear(); _filteredPaths = null; }
+            if (group.ExcludedFolders == null) group.ExcludedFolders = new List<string>();
+            if (!group.ExplicitFolderSelection && group.RootFolders.Count == 0)
+                group.RootFolders.AddRange(new[]{"Assets", "Packages", "ProjectSettings"});
+            group.RootFolders.RemoveAll(r => Under(r, path));
+            group.ExcludedFolders.RemoveAll(r => Under(r, path));
+            if (include) group.RootFolders.Add(path); else group.ExcludedFolders.Add(path);
+            group.ExplicitFolderSelection = true;
+            _hierarchyDirty = true; _profile = 3;
+        }
+        private void Scan(bool preserveTrees = false)
+        {
+            try { EditorUtility.DisplayProgressBar("Project Dumper", "Scanning project files...", .5f); _preview = ProjectMarkdownExporter.Preview(_settings); _previewSettings = JsonUtility.ToJson(_settings); _page = 0; if (!preserveTrees) _trees.Clear(); else foreach (var pair in _trees) pair.Value.RefreshSelected(_preview.Groups.FirstOrDefault(g => g.GroupKey == pair.Key.OutputFileName)); _filteredPaths = null; _hierarchyDirty = false; }
             catch (Exception e) { _preview = null; _lastLog = e.Message; Debug.LogException(e); }
             finally { EditorUtility.ClearProgressBar(); }
         }
