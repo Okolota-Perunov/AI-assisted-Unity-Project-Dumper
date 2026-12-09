@@ -1,3 +1,6 @@
+## 0.6.0
+- Per-category output splitting by target count or UTF-8 size, with cached estimates and intact source sections.
+
 ## 0.5.0
 - Deferred hierarchy edits; apply once to refresh preview.
 - Tri-state folder selection at every depth; recursive exclusions with more-specific inclusion overrides.

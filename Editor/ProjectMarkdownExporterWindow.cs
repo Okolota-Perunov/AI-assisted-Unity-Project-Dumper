@@ -250,6 +250,25 @@ namespace UnityProjectDumper.Editor
                     GUILayout.Label(!group.Enabled ? "Disabled" : _hierarchyDirty && _trees.TryGetValue(group, out var cached) ? cached.Count + " files / " + Size(cached.Bytes) : row == null ? "Scanning / refresh" : row.Count + " files / " + Size(row.SourceBytes), GUILayout.Width(150));
                 }
                 if (!_expanded.Contains(group)) return;
+                EditorGUILayout.LabelField("Output splitting", EditorStyles.boldLabel);
+                EditorGUI.BeginChangeCheck();
+                group.SplitMode = EditorGUILayout.Popup("Split by", Mathf.Clamp(group.SplitMode, 0, 2), new[]{"Global default", "File count", "File size (KiB)"});
+                if (group.SplitMode == 1) group.TargetFileCount = Mathf.Clamp(EditorGUILayout.DelayedIntField("Target files", group.TargetFileCount), 1, 1000);
+                if (group.SplitMode == 2) group.TargetSizeKiB = Mathf.Clamp(EditorGUILayout.DelayedIntField("Target KiB", group.TargetSizeKiB), 16, 65536);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    _profile = 3;
+                    if (row != null && _preview != null)
+                    {
+                        _preview.EstimatedFiles -= row.EstimatedParts;
+                        row.EstimatedParts = ProjectMarkdownExporter.EstimateParts(group, _settings, row.Count, row.EstimatedBytes);
+                        _preview.EstimatedFiles += row.EstimatedParts;
+                    }
+                }
+                if (row != null && row.EstimatedParts > 0 && !_hierarchyDirty)
+                    EditorGUILayout.LabelField("Output estimate", "~" + row.EstimatedParts + " MD / ~" + Size(row.EstimatedBytes / row.EstimatedParts) + " each");
+                EditorGUILayout.HelpBox("Whole source sections are preserved in custom modes. Sizes are approximate.", MessageType.None);
+
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     GUILayout.Label("Included folders (recursive)");

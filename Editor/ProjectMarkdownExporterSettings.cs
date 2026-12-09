@@ -18,6 +18,9 @@ namespace UnityProjectDumper.Editor
     public sealed class ProjectMarkdownExportGroup
     {
         public bool Enabled = true;
+        public int SplitMode = 0; // 0: global, 1: count, 2: size
+        public int TargetFileCount = 4;
+        public int TargetSizeKiB = 256;
         public int SortOrder;
         public string DisplayName = "Export Group";
         public string OutputFileName = "Export.md";

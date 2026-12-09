@@ -154,12 +154,21 @@ namespace UnityProjectDumper.Editor
                 }
                 row.Count = row.Paths.Count;
                 row.EstimatedBytes = row.Count == 0 ? 0 : chars;
-                row.EstimatedParts = row.Count == 0 ? 0 : settings.SplitLargeMarkdownFiles ? (int)Math.Min(int.MaxValue, Math.Ceiling((double)chars / settings.MaxCharactersPerOutputFile)) : 1;
+                row.EstimatedParts = EstimateParts(group, settings, row.Count, chars);
                 result.Groups.Add(row);
                 result.EstimatedBytes += row.EstimatedBytes;
                 result.EstimatedFiles += row.EstimatedParts;
             }
             return result;
+        }
+
+        internal static int EstimateParts(ProjectMarkdownExportGroup group, ProjectMarkdownExporterSettings settings, int count, long bytes)
+        {
+            if (count == 0) return 0;
+            if (group.SplitMode == 1) return Math.Min(count, Mathf.Clamp(group.TargetFileCount, 1, 1000));
+            if (group.SplitMode == 0 && !settings.SplitLargeMarkdownFiles) return 1;
+            long limit = group.SplitMode == 2 ? Mathf.Clamp(group.TargetSizeKiB, 16, 65536) * 1024L : settings.MaxCharactersPerOutputFile;
+            return (int)Math.Min(count, Math.Max(1, Math.Ceiling((double)bytes / limit)));
         }
 
         private static void NormalizeSettings(ProjectMarkdownExporterSettings settings)
@@ -495,7 +504,7 @@ namespace UnityProjectDumper.Editor
             IReadOnlyList<FileRecord> files,
             ExportResult result)
         {
-            using (MarkdownChunkWriter writer = new MarkdownChunkWriter(outputDirectory, group.OutputFileName, group.DisplayName, settings.SplitLargeMarkdownFiles, settings.MaxCharactersPerOutputFile))
+            using (MarkdownChunkWriter writer = new MarkdownChunkWriter(outputDirectory, group.OutputFileName, group.DisplayName, settings.SplitLargeMarkdownFiles, settings.MaxCharactersPerOutputFile, group.SplitMode, group.TargetFileCount, group.TargetSizeKiB))
             {
                 writer.AppendLine("Generated: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
                 writer.AppendLine("Unity: " + Application.unityVersion);
@@ -507,6 +516,7 @@ namespace UnityProjectDumper.Editor
 
                 foreach (FileRecord file in files)
                 {
+                    writer.BeginSection();
                     writer.AppendLine();
                     writer.AppendLine("---");
                     writer.AppendLine();
@@ -1300,12 +1310,24 @@ namespace UnityProjectDumper.Editor
             private readonly int _maxCharacters;
             private readonly StringBuilder _builder = new StringBuilder(128 * 1024);
             private int _part = 1;
+            private readonly int _mode, _targetCount;
+            private readonly long _targetBytes;
+            private readonly List<string> _sections = new List<string>();
+            public void BeginSection()
+            {
+                if (_mode == 0) return;
+                _sections.Add(_builder.ToString());
+                _builder.Clear();
+            }
+
             private bool _hasWrittenAnyPart;
 
             public readonly List<string> WrittenFiles = new List<string>();
 
-            public MarkdownChunkWriter(string outputDirectory, string baseFileName, string title, bool split, int maxCharacters)
+            public MarkdownChunkWriter(string outputDirectory, string baseFileName, string title, bool split, int maxCharacters, int mode = 0, int targetCount = 4, int targetSizeKiB = 256)
             {
+                _mode = mode; _targetCount = Mathf.Clamp(targetCount, 1, 1000);
+                _targetBytes = Mathf.Clamp(targetSizeKiB, 16, 65536) * 1024L;
                 _outputDirectory = outputDirectory;
                 _baseFileName = string.IsNullOrWhiteSpace(baseFileName) ? "Export.md" : baseFileName;
                 _title = string.IsNullOrWhiteSpace(title) ? Path.GetFileNameWithoutExtension(_baseFileName) : title;
@@ -1317,7 +1339,7 @@ namespace UnityProjectDumper.Editor
             public void Append(string text)
             {
                 text = text ?? string.Empty;
-                if (_split && _builder.Length > 0 && _builder.Length + text.Length > _maxCharacters)
+                if (_mode == 0 && _split && _builder.Length > 0 && _builder.Length + text.Length > _maxCharacters)
                     FlushInternal(false);
 
                 _builder.Append(text);
@@ -1335,7 +1357,34 @@ namespace UnityProjectDumper.Editor
 
             public void Flush()
             {
-                FlushInternal(true);
+                if (_mode == 0) { FlushInternal(true); return; }
+                if (_hasWrittenAnyPart) return;
+                if (_builder.Length > 0) _sections.Add(_builder.ToString());
+                _builder.Clear();
+                if (_sections.Count == 0) return;
+                string intro = _sections[0];
+                var sections = _sections.Skip(1).ToList();
+                var sizes = sections.Select(x => (long)Encoding.UTF8.GetByteCount(x)).ToArray();
+                long remaining = sizes.Sum() + Encoding.UTF8.GetByteCount(intro);
+                int parts = _mode == 1 ? Math.Min(_targetCount, Math.Max(1, sections.Count)) : int.MaxValue;
+                int index = 0;
+                var outputs = new List<string>();
+                do
+                {
+                    var part = new StringBuilder(outputs.Count == 0 ? intro : "# " + _title + " — continued\n\n");
+                    long bytes = Encoding.UTF8.GetByteCount(part.ToString());
+                    long target = _mode == 1 ? (long)Math.Ceiling((double)remaining / Math.Max(1, parts - outputs.Count)) : _targetBytes;
+                    int start = index;
+                    while (index < sections.Count)
+                    {
+                        if (index > start && (_mode == 1 ? sections.Count - index <= parts - outputs.Count - 1 || (bytes + sizes[index] > target && parts - outputs.Count > 1) : bytes + sizes[index] > target)) break;
+                        part.Append(sections[index]); bytes += sizes[index++];
+                    }
+                    remaining -= bytes;
+                    outputs.Add(part.ToString());
+                } while (index < sections.Count);
+                for (int i = 0; i < outputs.Count; i++) WriteFile(outputs.Count == 1 ? _baseFileName : BuildPartFileName(_baseFileName, i + 1), outputs[i]);
+                _sections.Clear();
             }
 
             public void Dispose()
