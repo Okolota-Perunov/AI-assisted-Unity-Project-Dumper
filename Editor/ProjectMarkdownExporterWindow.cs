@@ -6,6 +6,15 @@ using System.Linq;
 using UnityEditor;
 using UnityEditor.IMGUI.Controls;
 using UnityEngine;
+#if UNITY_6000_2_OR_NEWER
+using FolderTreeBase = UnityEditor.IMGUI.Controls.TreeView<int>;
+using FolderTreeItem = UnityEditor.IMGUI.Controls.TreeViewItem<int>;
+using FolderTreeState = UnityEditor.IMGUI.Controls.TreeViewState<int>;
+#else
+using FolderTreeBase = UnityEditor.IMGUI.Controls.TreeView;
+using FolderTreeItem = UnityEditor.IMGUI.Controls.TreeViewItem;
+using FolderTreeState = UnityEditor.IMGUI.Controls.TreeViewState;
+#endif
 
 namespace UnityProjectDumper.Editor
 {
@@ -24,9 +33,9 @@ namespace UnityProjectDumper.Editor
         private int _page;
         private readonly Dictionary<ProjectMarkdownExportGroup, FolderTree> _trees = new Dictionary<ProjectMarkdownExportGroup, FolderTree>();
         private List<string> _filteredPaths;
-        private sealed class FolderTree : TreeView
+        private sealed class FolderTree : FolderTreeBase
         {
-            private sealed class Node : TreeViewItem
+            private sealed class Node : FolderTreeItem
             {
                 public string Path;
                 public bool Included;
@@ -38,7 +47,7 @@ namespace UnityProjectDumper.Editor
             private readonly Action<string> _remove;
             private int _nextId = 1;
             private Node _root;
-            public FolderTree(List<string> roots, ProjectMarkdownExporter.PreviewGroup preview, Action<string> remove) : base(new TreeViewState())
+            public FolderTree(List<string> roots, ProjectMarkdownExporter.PreviewGroup preview, Action<string> remove) : base(new FolderTreeState())
             {
                 _remove = remove;
                 rowHeight = 21; showBorder = true; showAlternatingRowBackgrounds = true;
@@ -64,7 +73,7 @@ namespace UnityProjectDumper.Editor
                 node = new Node(_nextId++, parent.depth + 1, path.Substring(slash + 1), path);
                 _nodes.Add(path, node); parent.AddChild(node); return node;
             }
-            protected override TreeViewItem BuildRoot() { return _root; }
+            protected override FolderTreeItem BuildRoot() { return _root; }
             protected override void RowGUI(RowGUIArgs args)
             {
                 var node = (Node)args.item;

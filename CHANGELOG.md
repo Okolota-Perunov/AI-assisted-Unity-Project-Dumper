@@ -1,3 +1,6 @@
+## 0.4.1
+- Use typed IMGUI TreeView API on Unity 6.2 and newer; retain legacy API on older editors.
+
 ## 0.4.0
 - Virtualized category folder hierarchy with cached aggregate statistics and path filtering.
 
