@@ -103,6 +103,65 @@ namespace UnityProjectDumper.Editor
             return result;
         }
 
+        public sealed class PreviewGroup
+        {
+            public string Name, Mode, GroupKey;
+            public Dictionary<string, long> PathBytes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            public int Count, EstimatedParts;
+            public long SourceBytes, EstimatedBytes;
+            public List<string> Paths = new List<string>();
+        }
+
+        public sealed class PreviewResult
+        {
+            public List<PreviewGroup> Groups = new List<PreviewGroup>();
+            public List<string> IndexedPaths = new List<string>();
+            public List<string> Warnings = new List<string>();
+            public long EstimatedBytes;
+            public int EstimatedFiles;
+        }
+
+        public static PreviewResult Preview(ProjectMarkdownExporterSettings settings)
+        {
+            settings.EnsureDefaults();
+            NormalizeSettings(settings);
+            var result = new PreviewResult();
+            var groups = settings.Groups.Where(g => g != null && g.Enabled).ToList();
+            if (groups.Count == 0 && !settings.ExportAssetIndex)
+                throw new InvalidOperationException("Select at least one content group or enable the asset index.");
+            var files = DiscoverFiles(GetProjectRoot(), settings, groups, result.Warnings.Add);
+            result.IndexedPaths = files.Select(f => f.RelativePath).OrderBy(p => p).ToList();
+            // Heuristic only: generated JSON, metadata and Unicode can change the final size.
+            result.EstimatedFiles = 2 + (settings.ExportOverview ? 1 : 0) + (settings.ExportAssetIndex ? 1 : 0);
+            result.EstimatedBytes = 4096 + files.Count * 700L;
+            foreach (var group in groups)
+            {
+                var row = new PreviewGroup { Name = group.DisplayName, Mode = group.ContentMode.ToString(), GroupKey = group.OutputFileName };
+                long chars = 512;
+                foreach (var file in files.Where(f => MatchesGroup(f, group)))
+                {
+                    row.Paths.Add(file.RelativePath);
+                    row.PathBytes[file.RelativePath] = file.SizeBytes;
+                    row.SourceBytes += file.SizeBytes;
+                    chars += 500 + file.RelativePath.Length * 3;
+                    if (group.ContentMode == ProjectMarkdownContentMode.CSharpCode ||
+                        (group.ContentMode != ProjectMarkdownContentMode.IndexOnly && group.IncludeRawText && IsKnownTextExtension(file.Extension)))
+                        chars += Math.Min(file.SizeBytes, (long)settings.MaxCharactersPerSourceFile);
+                    if (group.ContentMode == ProjectMarkdownContentMode.UnityObjectJson || group.ContentMode == ProjectMarkdownContentMode.PrefabSummaryAndYaml)
+                        chars += Math.Min(file.SizeBytes, (long)settings.MaxCharactersPerSourceFile) + 1000;
+                    if (group.IncludeMetaFile && File.Exists(file.AbsolutePath + ".meta"))
+                        chars += Math.Min(new FileInfo(file.AbsolutePath + ".meta").Length, (long)settings.MaxCharactersPerSourceFile);
+                }
+                row.Count = row.Paths.Count;
+                row.EstimatedBytes = row.Count == 0 ? 0 : chars;
+                row.EstimatedParts = row.Count == 0 ? 0 : settings.SplitLargeMarkdownFiles ? (int)Math.Min(int.MaxValue, Math.Ceiling((double)chars / settings.MaxCharactersPerOutputFile)) : 1;
+                result.Groups.Add(row);
+                result.EstimatedBytes += row.EstimatedBytes;
+                result.EstimatedFiles += row.EstimatedParts;
+            }
+            return result;
+        }
+
         private static void NormalizeSettings(ProjectMarkdownExporterSettings settings)
         {
             settings.MaxCharactersPerOutputFile = Mathf.Max(50000, settings.MaxCharactersPerOutputFile);
@@ -374,6 +433,7 @@ namespace UnityProjectDumper.Editor
 
         private static bool MatchesGroup(FileRecord file, ProjectMarkdownExportGroup group)
         {
+            if (group.ExplicitFolderSelection && (group.RootFolders == null || group.RootFolders.Count == 0)) return false;
             if (group.RootFolders != null && group.RootFolders.Count > 0)
             {
                 bool rootMatch = false;

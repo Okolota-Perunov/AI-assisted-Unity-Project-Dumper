@@ -1,6 +1,8 @@
 #if UNITY_EDITOR
 using System;
 using System.IO;
+using System.Collections.Generic;
+using System.Linq;
 using UnityEditor;
 using UnityEngine;
 
@@ -8,202 +10,222 @@ namespace UnityProjectDumper.Editor
 {
     public sealed class ProjectMarkdownExporterWindow : EditorWindow
     {
-        private const string DefaultSettingsAssetPath = "Assets/Editor/UnityProjectDumper/ProjectMarkdownExporterSettings.asset";
-
         [SerializeField] private ProjectMarkdownExporterSettings _settings;
+        [SerializeField] private ProjectMarkdownExporterSettings _asset;
         [SerializeField] private Vector2 _scroll;
-        [SerializeField] private string _lastOutputDirectory;
-        [SerializeField] private string _lastLog;
+        [SerializeField] private string _lastOutputDirectory, _lastLog;
+        [SerializeField] private int _profile;
+        [SerializeField] private bool _advanced, _showPaths;
+        [SerializeField] private string _filter = "";
+        private ProjectMarkdownExporter.PreviewResult _preview;
+        private UnityEditor.Editor _inspector;
+        private string _previewSettings;
+        private int _page;
+        private readonly HashSet<ProjectMarkdownExportGroup> _expanded = new HashSet<ProjectMarkdownExportGroup>();
+        private bool _scanQueued;
+        private static readonly string[] Profiles = { "Recommended", "Code only", "Full", "Custom" };
 
         [MenuItem("Tools/Project Dumper/Open")]
         public static void Open()
         {
-            ProjectMarkdownExporterWindow window = GetWindow<ProjectMarkdownExporterWindow>();
-            window.titleContent = new GUIContent("Markdown Exporter");
-            window.minSize = new Vector2(620f, 520f);
-            window.TryAutoLoadSettings();
+            var window = GetWindow<ProjectMarkdownExporterWindow>();
+            window.titleContent = new GUIContent("Project Dumper");
+            window.minSize = new Vector2(560, 480);
             window.Show();
         }
-
-        private void OnEnable()
+        private void OnEnable() { if (_settings == null) ApplyProfile(0); QueueScan(); }
+        private void OnDisable() { EditorApplication.delayCall -= AutoScan; _scanQueued = false; }
+        private void QueueScan() { _preview = null; if (_scanQueued) return; _scanQueued = true; EditorApplication.delayCall += AutoScan; }
+        private void AutoScan() { _scanQueued = false; if (this == null || _settings == null) return; if (_settings.Groups.Any(g => g != null && g.Enabled) || _settings.ExportAssetIndex) Scan(); Repaint(); }
+        private void OnDestroy() { if (_inspector != null) DestroyImmediate(_inspector); if (_settings != null) DestroyImmediate(_settings); }
+        private void ReplaceSettings(ProjectMarkdownExporterSettings value)
         {
-            TryAutoLoadSettings();
+            if (_inspector != null) DestroyImmediate(_inspector);
+            _inspector = null;
+            if (_settings != null) DestroyImmediate(_settings);
+            _expanded.Clear();
+            _settings = value;
+            _settings.hideFlags = HideFlags.HideAndDontSave;
+            QueueScan();
         }
-
+        private void ApplyProfile(int profile)
+        {
+            var value = ProjectMarkdownExporterSettings.CreateRuntimeDefault();
+            foreach (var group in value.Groups)
+                group.Enabled = profile == 2 || (profile == 1 ? group.SortOrder <= 20 : group.SortOrder <= 40);
+            ReplaceSettings(value);
+            foreach (var group in value.Groups.Where(g => g.Enabled)) Detect(group);
+            _profile = profile;
+        }
         private void OnGUI()
         {
+            if (_settings == null) ApplyProfile(0);
             _scroll = EditorGUILayout.BeginScrollView(_scroll);
-
-            EditorGUILayout.LabelField("Unity Project Markdown Exporter", EditorStyles.boldLabel);
-            EditorGUILayout.HelpBox(
-                "Exports project audit context into separated Markdown files: C# sources, asset index, ScriptableObjects, prefabs/scenes YAML, packages, project settings, animation and text configs.",
-                MessageType.Info);
-
-            EditorGUILayout.Space(8f);
-            DrawSettingsBlock();
-            EditorGUILayout.Space(8f);
-            DrawActionsBlock();
-            EditorGUILayout.Space(8f);
-            DrawLastResultBlock();
-
+            EditorGUILayout.LabelField("Project Dumper", EditorStyles.boldLabel);
+            EditorGUILayout.HelpBox("Choose content, scan a preview, then export. No settings asset required. Save project changes first and review dumps for secrets before sharing.", MessageType.Info);
+            int profile = EditorGUILayout.Popup("Export profile", _profile, Profiles);
+            if (profile != _profile) { if (profile < 3) ApplyProfile(profile); else _profile = 3; }
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField("Content to export", EditorStyles.boldLabel);
+            foreach (var group in _settings.Groups.Where(g => g != null)) DrawGroup(group);
+            EditorGUI.BeginChangeCheck();
+            _settings.ExportOverview = EditorGUILayout.ToggleLeft("Project overview", _settings.ExportOverview);
+            _settings.ExportAssetIndex = EditorGUILayout.ToggleLeft("Full asset index (includes other discovered files)", _settings.ExportAssetIndex);
+            if (EditorGUI.EndChangeCheck()) { _profile = 3; QueueScan(); }
+            EditorGUILayout.HelpBox("PROJECT_INDEX.json and PROJECT_CONTEXT.md are always included. Full asset index broadens discovery beyond selected groups.", MessageType.None);
+            _advanced = EditorGUILayout.Foldout(_advanced, "Advanced settings / reusable profiles", true);
+            if (_advanced)
+            {
+                _asset = (ProjectMarkdownExporterSettings)EditorGUILayout.ObjectField("Settings asset", _asset, typeof(ProjectMarkdownExporterSettings), false);
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    using (new EditorGUI.DisabledScope(_asset == null))
+                        if (GUILayout.Button("Load copy")) { ReplaceSettings(Instantiate(_asset)); _profile = 3; }
+                    if (GUILayout.Button("Save as asset")) SaveProfile();
+                }
+                UnityEditor.Editor.CreateCachedEditor(_settings, null, ref _inspector);
+                EditorGUI.BeginChangeCheck();
+                _inspector.OnInspectorGUI();
+                if (EditorGUI.EndChangeCheck()) { _profile = 3; QueueScan(); }
+            }
+            if (_preview != null && _previewSettings != JsonUtility.ToJson(_settings)) QueueScan();
+            bool valid = _settings.Groups.Any(g => g != null && g.Enabled) || _settings.ExportAssetIndex;
+            using (new EditorGUI.DisabledScope(!valid))
+                if (GUILayout.Button("Scan / Refresh Preview", GUILayout.Height(30))) Scan();
+            if (!valid) EditorGUILayout.HelpBox("Select at least one group or the full asset index.", MessageType.Warning);
+            DrawPreview();
+            using (new EditorGUI.DisabledScope(!valid || _preview == null))
+                if (GUILayout.Button("Export Project Context", GUILayout.Height(36))) RunExport();
+            if (!string.IsNullOrEmpty(_lastOutputDirectory) && GUILayout.Button("Open last output folder"))
+                EditorUtility.RevealInFinder(_lastOutputDirectory);
+            if (!string.IsNullOrEmpty(_lastLog)) EditorGUILayout.HelpBox(_lastLog, MessageType.None);
             EditorGUILayout.EndScrollView();
         }
-
-        private void DrawSettingsBlock()
+        private void Changed() { _profile = 3; QueueScan(); }
+        private static bool Under(string path, string root) => path.Equals(root, StringComparison.OrdinalIgnoreCase) || path.StartsWith(root.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase);
+        private void Detect(ProjectMarkdownExportGroup group)
         {
-            EditorGUILayout.LabelField("Settings", EditorStyles.boldLabel);
-
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                _settings = (ProjectMarkdownExporterSettings)EditorGUILayout.ObjectField(
-                    "Settings Asset",
-                    _settings,
-                    typeof(ProjectMarkdownExporterSettings),
-                    false);
-
-                if (GUILayout.Button("Create Default", GUILayout.Width(120f)))
-                    CreateDefaultSettingsAsset();
-            }
-
-            if (_settings == null)
-            {
-                EditorGUILayout.HelpBox("No settings asset selected. Export will use runtime defaults.", MessageType.Warning);
-                return;
-            }
-
-            using (new EditorGUI.DisabledScope(true))
-            {
-                EditorGUILayout.TextField("Output Root", _settings.OutputRootFolder);
-                EditorGUILayout.IntField("Groups", _settings.Groups != null ? _settings.Groups.Count : 0);
-            }
-
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                if (GUILayout.Button("Select Asset"))
-                    Selection.activeObject = _settings;
-
-                if (GUILayout.Button("Reset Groups To Defaults"))
-                {
-                    Undo.RecordObject(_settings, "Reset Markdown Export Groups");
-                    _settings.ResetToDefaultGroups();
-                    EditorUtility.SetDirty(_settings);
-                    AssetDatabase.SaveAssets();
-                }
-            }
-        }
-
-        private void DrawActionsBlock()
-        {
-            EditorGUILayout.LabelField("Export", EditorStyles.boldLabel);
-
-            if (GUILayout.Button("Export Markdown Audit Dump", GUILayout.Height(38f)))
-                RunExport();
-
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                if (GUILayout.Button("Open Last Output Folder"))
-                {
-                    if (!string.IsNullOrEmpty(_lastOutputDirectory) && Directory.Exists(_lastOutputDirectory))
-                        EditorUtility.RevealInFinder(_lastOutputDirectory);
-                    else
-                        EditorUtility.DisplayDialog("Markdown Exporter", "No existing output folder found yet.", "OK");
-                }
-
-                if (GUILayout.Button("Ping Settings Asset"))
-                {
-                    if (_settings != null)
-                        EditorGUIUtility.PingObject(_settings);
-                }
-            }
-        }
-
-        private void DrawLastResultBlock()
-        {
-            EditorGUILayout.LabelField("Last Result", EditorStyles.boldLabel);
-
-            using (new EditorGUI.DisabledScope(true))
-            {
-                EditorGUILayout.TextField("Output", _lastOutputDirectory ?? string.Empty);
-            }
-
-            if (!string.IsNullOrEmpty(_lastLog))
-            {
-                EditorGUILayout.LabelField("Log");
-                EditorGUILayout.TextArea(_lastLog, GUILayout.MinHeight(120f));
-            }
-        }
-
-        private void RunExport()
-        {
+            var copy = Instantiate(_settings);
             try
             {
-                _lastLog = string.Empty;
-                ProjectMarkdownExporterSettings effectiveSettings = _settings != null
-                    ? _settings
-                    : ProjectMarkdownExporterSettings.CreateRuntimeDefault();
-
-                ProjectMarkdownExporter.ExportResult result;
-                try { result = ProjectMarkdownExporter.Export(effectiveSettings, AppendLog); }
-                finally { if (_settings == null) DestroyImmediate(effectiveSettings); }
+                int index = _settings.Groups.IndexOf(group);
+                foreach (var g in copy.Groups.Where(g => g != null)) g.Enabled = false;
+                var target = copy.Groups[index]; target.Enabled = true; copy.ExportAssetIndex = false;
+                var defaults = ProjectMarkdownExporterSettings.CreateDefaultGroups().FirstOrDefault(g => g.OutputFileName == group.OutputFileName);
+                target.RootFolders = defaults == null ? new List<string>{"Assets", "Packages", "ProjectSettings"} : new List<string>(defaults.RootFolders);
+                target.ExplicitFolderSelection = false;
+                var result = ProjectMarkdownExporter.Preview(copy);
+                if (result.Warnings.Count > 0) { _lastLog = string.Join("\n", result.Warnings); return; }
+                // Direct parent folders preserve root-level files; overlapping roots are counted once by discovery.
+                group.RootFolders = result.Groups[0].Paths.Select(p => Path.GetDirectoryName(p).Replace('\\','/')).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(p => p).ToList();
+                group.ExplicitFolderSelection = true;
+            }
+            catch (Exception e) { _lastLog = e.Message; Debug.LogException(e); }
+            finally { DestroyImmediate(copy); }
+        }
+        private void DrawGroup(ProjectMarkdownExportGroup group)
+        {
+            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+            {
+                var row = _preview?.Groups.FirstOrDefault(g => g.GroupKey == group.OutputFileName);
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    bool enabled = EditorGUILayout.Toggle(group.Enabled, GUILayout.Width(18));
+                    if (enabled != group.Enabled) { group.Enabled = enabled; if (enabled && !group.ExplicitFolderSelection) Detect(group); Changed(); }
+                    bool open = EditorGUILayout.Foldout(_expanded.Contains(group), group.DisplayName, true);
+                    if (open) _expanded.Add(group); else _expanded.Remove(group);
+                    GUILayout.Label(!group.Enabled ? "Disabled" : row == null ? "Scanning / refresh" : row.Count + " files / " + Size(row.SourceBytes), GUILayout.Width(150));
+                }
+                if (!_expanded.Contains(group)) return;
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    GUILayout.Label("Included folders (recursive)");
+                    if (GUILayout.Button("Auto-detect", GUILayout.Width(100))) { Detect(group); Changed(); }
+                }
+                if (group.RootFolders == null) group.RootFolders = new List<string>();
+                foreach (var root in group.RootFolders.ToArray())
+                {
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        EditorGUILayout.SelectableLabel(root, GUILayout.Height(EditorGUIUtility.singleLineHeight));
+                        if (row != null) { var matches = row.PathBytes.Where(p => Under(p.Key, root)).ToList(); GUILayout.Label(matches.Count + " / " + Size(matches.Sum(p => p.Value)), GUILayout.Width(115)); }
+                        if (GUILayout.Button("Remove", GUILayout.Width(65))) { group.RootFolders.Remove(root); group.ExplicitFolderSelection = true; Changed(); }
+                    }
+                }
+                if (GUILayout.Button("+ Add folder"))
+                {
+                    string project = Path.GetFullPath(Path.Combine(Application.dataPath, "..")).Replace('\\','/').TrimEnd('/');
+                    string selected = EditorUtility.OpenFolderPanel("Select project folder", Application.dataPath, "");
+                    if (!string.IsNullOrEmpty(selected))
+                    {
+                        selected = Path.GetFullPath(selected).Replace('\\','/').TrimEnd('/');
+                        string relative = Under(selected, project) && selected.Length > project.Length ? selected.Substring(project.Length + 1) : "";
+                        if (!new[]{"Assets", "Packages", "ProjectSettings"}.Any(r => Under(relative,r))) EditorUtility.DisplayDialog("Invalid folder", "Select a folder inside Assets, Packages or ProjectSettings.", "OK");
+                        else if (!group.RootFolders.Any(r => Under(relative,r))) { group.RootFolders.RemoveAll(r => Under(r,relative)); group.RootFolders.Add(relative); group.ExplicitFolderSelection = true; Changed(); }
+                        else EditorUtility.DisplayDialog("Already included", "An existing recursive folder already includes this location.", "OK");
+                    }
+                }
+                if (group.RootFolders.Count == 0) EditorGUILayout.HelpBox(group.ExplicitFolderSelection ? "No folders selected: this category exports no files." : "All supported roots (advanced profile).", MessageType.Info);
+                EditorGUILayout.LabelField("Overlapping folders are counted once in category totals.", EditorStyles.miniLabel);
+            }
+        }
+        private void Scan()
+        {
+            try { EditorUtility.DisplayProgressBar("Project Dumper", "Scanning project files...", .5f); _preview = ProjectMarkdownExporter.Preview(_settings); _previewSettings = JsonUtility.ToJson(_settings); _page = 0; }
+            catch (Exception e) { _preview = null; _lastLog = e.Message; Debug.LogException(e); }
+            finally { EditorUtility.ClearProgressBar(); }
+        }
+        private static string Size(long bytes) => bytes < 1024 ? bytes + " B" : bytes < 1048576 ? (bytes / 1024d).ToString("F1") + " KiB" : (bytes / 1048576d).ToString("F2") + " MiB";
+        private void DrawPreview()
+        {
+            if (_preview == null) return;
+            EditorGUILayout.LabelField("Export preview", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Unique indexed files", _preview.IndexedPaths.Count.ToString());
+            EditorGUILayout.LabelField("Estimated output", "~" + Size(_preview.EstimatedBytes) + " / ~" + _preview.EstimatedFiles + " files");
+            EditorGUILayout.HelpBox("Approximation, not a size guarantee. Generated JSON, YAML summaries, encoding and chunk boundaries affect the result. Source sizes are measured; output sizes are estimated. Refresh after project changes.", MessageType.Info);
+            foreach (var group in _preview.Groups)
+            {
+                EditorGUILayout.LabelField(group.Name, EditorStyles.boldLabel);
+                EditorGUILayout.LabelField(group.Count + " inputs / " + Size(group.SourceBytes) + " on disk", "~" + Size(group.EstimatedBytes) + " / ~" + group.EstimatedParts + " MD");
+            }
+            foreach (var warning in _preview.Warnings) EditorGUILayout.HelpBox(warning, MessageType.Warning);
+            _showPaths = EditorGUILayout.Foldout(_showPaths, "Inspect included paths", true);
+            if (!_showPaths) return;
+            string filter = EditorGUILayout.TextField("Filter paths", _filter);
+            if (filter != _filter) { _filter = filter; _page = 0; }
+            var paths = _preview.IndexedPaths.Where(p => p.IndexOf(_filter ?? "", StringComparison.OrdinalIgnoreCase) >= 0).ToList();
+            int pages = Math.Max(1, (paths.Count + 49) / 50);
+            _page = Mathf.Clamp(_page, 0, pages - 1);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (GUILayout.Button("Previous")) _page = Math.Max(0, _page - 1);
+                GUILayout.Label(($"{_page + 1}/{pages} ({paths.Count} paths)"));
+                if (GUILayout.Button("Next")) _page = Math.Min(pages - 1, _page + 1);
+            }
+            foreach (var path in paths.Skip(_page * 50).Take(50)) EditorGUILayout.SelectableLabel(path, GUILayout.Height(EditorGUIUtility.singleLineHeight));
+        }
+        private void SaveProfile()
+        {
+            string path = EditorUtility.SaveFilePanelInProject("Save export profile", "DumperProfile", "asset", "Choose a location");
+            if (string.IsNullOrEmpty(path)) return;
+            if (AssetDatabase.LoadMainAssetAtPath(path) != null) { EditorUtility.DisplayDialog("Profile", "Choose a new file name.", "OK"); return; }
+            var copy = Instantiate(_settings); copy.hideFlags = HideFlags.None;
+            AssetDatabase.CreateAsset(copy, path); AssetDatabase.SaveAssets(); _asset = copy;
+        }
+        private void RunExport()
+        {
+            if (!EditorUtility.DisplayDialog("Export context", "Export selected project content? Files may contain confidential information. Preview is an estimate and project files may have changed.", "Export", "Cancel")) return;
+            try
+            {
+                EditorUtility.DisplayProgressBar("Project Dumper", "Exporting context...", .5f);
+                var result = ProjectMarkdownExporter.Export(_settings, message => Debug.Log("[Project Dumper] " + message));
                 _lastOutputDirectory = result.OutputDirectory;
-
-                AppendLog("Files discovered: " + result.TotalFilesDiscovered);
-                AppendLog("Files matched by groups: " + result.TotalFilesExported);
-                AppendLog("Output files written: " + result.WrittenFiles.Count);
-                AppendLog("Output: " + result.OutputDirectory);
-
-                EditorUtility.DisplayDialog(
-                    "Markdown Export Complete",
-                    "Exported " + result.WrittenFiles.Count + " markdown file(s).\n\n" + result.OutputDirectory,
-                    "OK");
+                long bytes = result.WrittenFiles.Select(f => new FileInfo(Path.Combine(result.OutputDirectory, f))).Where(f => f.Exists).Sum(f => f.Length);
+                _lastLog = "Export complete: " + result.WrittenFiles.Count + " files, " + Size(bytes) + "\n" + result.OutputDirectory;
+                _preview = null;
             }
-            catch (Exception exception)
-            {
-                Debug.LogException(exception);
-                AppendLog("ERROR: " + exception);
-                EditorUtility.DisplayDialog("Markdown Export Failed", exception.Message, "OK");
-            }
-        }
-
-        private void AppendLog(string message)
-        {
-            Debug.Log("[ProjectMarkdownExporter] " + message);
-            _lastLog += DateTime.Now.ToString("HH:mm:ss") + "  " + message + Environment.NewLine;
-            Repaint();
-        }
-
-        private void TryAutoLoadSettings()
-        {
-            if (_settings != null)
-                return;
-
-            _settings = AssetDatabase.LoadAssetAtPath<ProjectMarkdownExporterSettings>(DefaultSettingsAssetPath);
-        }
-
-        private void CreateDefaultSettingsAsset()
-        {
-            string directory = Path.GetDirectoryName(DefaultSettingsAssetPath);
-            if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
-                Directory.CreateDirectory(directory);
-
-            ProjectMarkdownExporterSettings existing = AssetDatabase.LoadAssetAtPath<ProjectMarkdownExporterSettings>(DefaultSettingsAssetPath);
-            if (existing != null)
-            {
-                _settings = existing;
-                Selection.activeObject = existing;
-                EditorGUIUtility.PingObject(existing);
-                return;
-            }
-
-            ProjectMarkdownExporterSettings asset = CreateInstance<ProjectMarkdownExporterSettings>();
-            asset.ResetToDefaultGroups();
-            AssetDatabase.CreateAsset(asset, DefaultSettingsAssetPath);
-            AssetDatabase.SaveAssets();
-            AssetDatabase.Refresh();
-
-            _settings = asset;
-            Selection.activeObject = asset;
-            EditorGUIUtility.PingObject(asset);
+            catch (Exception e) { _lastLog = e.Message; Debug.LogException(e); }
+            finally { EditorUtility.ClearProgressBar(); }
         }
     }
 }
