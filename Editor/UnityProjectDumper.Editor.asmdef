@@ -1,0 +1,7 @@
+{
+  "name": "UnityProjectDumper.Editor",
+  "rootNamespace": "UnityProjectDumper.Editor",
+  "includePlatforms": [
+    "Editor"
+  ]
+}
