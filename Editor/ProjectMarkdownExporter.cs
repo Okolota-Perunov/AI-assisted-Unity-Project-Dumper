@@ -13,7 +13,7 @@ namespace UnityProjectDumper.Editor
 {
     public static class ProjectMarkdownExporter
     {
-        public const string ExporterOptimizationVersion = "focused-discovery-scriptableobject-only-v1";
+        public const string ExporterOptimizationVersion = "snapshot-v3";
 
         private const string Unknown = "-";
 
@@ -25,6 +25,8 @@ namespace UnityProjectDumper.Editor
             public int TotalFilesDiscovered;
             public int TotalFilesExported;
             public int TotalAssetsIndexed;
+            public string SnapshotId;
+            public int Added, Modified, Deleted, Moved;
         }
 
         private sealed class FileRecord
@@ -50,9 +52,10 @@ namespace UnityProjectDumper.Editor
 
             string projectRoot = GetProjectRoot();
             string outputDirectory = BuildOutputDirectory(projectRoot, settings);
-            Directory.CreateDirectory(outputDirectory);
-
+            // Avoid stale files from older exports and never overwrite an existing export.
+            if (Directory.Exists(outputDirectory)) outputDirectory += "_" + Guid.NewGuid().ToString("N").Substring(0, 8);
             ExportResult result = new ExportResult { OutputDirectory = outputDirectory };
+            DumperContextTools.Findings = new DumperContextTools.SecretReport();
 
             List<ProjectMarkdownExportGroup> enabledGroups = settings.Groups
                 .Where(g => g != null && g.Enabled)
@@ -60,12 +63,27 @@ namespace UnityProjectDumper.Editor
                 .ThenBy(g => g.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            List<FileRecord> allFiles = DiscoverFiles(projectRoot, settings, enabledGroups, log);
+            List<FileRecord> discovered = DiscoverFiles(projectRoot, settings, enabledGroups, log);
+            var selected = DumperContextTools.Select(projectRoot, discovered.Select(f => f.RelativePath), settings);
+            var allFiles = discovered.Where(f => selected.Contains(f.RelativePath)).ToList();
+            string scope = DumperSnapshots.Scope(settings);
+            var baseline = settings.DeltaExport ? DumperSnapshots.Load(projectRoot, scope, settings.ParentSnapshotId) : null;
+            if (settings.DeltaExport && baseline == null) throw new InvalidOperationException("No baseline for this exact profile. Export a Full Snapshot first.");
+            var snapshot = DumperSnapshots.Capture(projectRoot, scope, allFiles.Select(f => f.RelativePath), baseline, settings.DeltaExport, settings.IncludeMigrationReceipts);
+            var changes = baseline == null ? new List<DumperSnapshots.Change>() : DumperSnapshots.Compare(baseline, snapshot);
+            var changedPaths = new HashSet<string>(changes.Where(c => c.kind != "deleted").Select(c => c.path), StringComparer.Ordinal);
+            var exportFiles = settings.DeltaExport ? allFiles.Where(f => changedPaths.Contains(f.RelativePath)).ToList() : allFiles;
+            result.SnapshotId = snapshot.snapshotId;
+            result.Added = changes.Count(c => c.kind == "added"); result.Modified = changes.Count(c => c.kind == "modified");
+            result.Deleted = changes.Count(c => c.kind == "deleted"); result.Moved = changes.Count(c => c.kind == "moved");
             result.TotalFilesDiscovered = allFiles.Count;
-
+            Directory.CreateDirectory(outputDirectory);
+            // Marker remains on any interrupted/failed output. Only a completed export is a valid source.
+            string incomplete = Path.Combine(outputDirectory, "EXPORT_INCOMPLETE.txt");
+            File.WriteAllText(incomplete, "Do not use this export until the marker is removed by Project Dumper.");
             foreach (ProjectMarkdownExportGroup group in enabledGroups)
             {
-                List<FileRecord> groupFiles = allFiles
+                List<FileRecord> groupFiles = exportFiles
                     .Where(file => MatchesGroup(file, group))
                     .OrderBy(file => file.RelativePath, StringComparer.OrdinalIgnoreCase)
                     .ToList();
@@ -83,16 +101,34 @@ namespace UnityProjectDumper.Editor
             if (settings.ExportAssetIndex)
             {
                 log?.Invoke("Exporting Asset Index");
-                ExportAssetIndex(outputDirectory, settings, allFiles, result);
+                ExportAssetIndex(outputDirectory, settings, exportFiles, result);
             }
 
             log?.Invoke("Exporting AI Project Index");
             ProjectMigrationAiIndexExporter.Export(
                 projectRoot,
                 outputDirectory,
-                allFiles.Select(file => file.RelativePath).ToArray(),
-                result.WrittenFiles, settings.ProjectIndexTargetCount);
+                exportFiles.Select(file => file.RelativePath).ToArray(),
+                result.WrittenFiles, settings.ProjectIndexTargetCount, settings, snapshot);
 
+            string manifestName = settings.DeltaExport ? "PROJECT_DELTA.json" : "SNAPSHOT_INFO.json";
+            File.WriteAllText(Path.Combine(outputDirectory, manifestName), JsonUtility.ToJson(DumperSnapshots.Manifest(snapshot, changes), true), new UTF8Encoding(false));
+            result.WrittenFiles.Add(manifestName);
+            if (settings.SemanticIndexes)
+            {
+                string graphName = "DEPENDENCY_INDEX.json";
+                var graph = DumperContextTools.Graph(projectRoot, exportFiles.Select(f => f.RelativePath), discovered.Select(f => f.RelativePath), settings.IncludeCSharpNameHints);
+                File.WriteAllText(Path.Combine(outputDirectory, graphName), JsonUtility.ToJson(graph, true), new UTF8Encoding(false));
+                result.WrittenFiles.Add(graphName);
+            }
+            File.AppendAllText(Path.Combine(outputDirectory, "PROJECT_CONTEXT.md"),
+                "\n## Snapshot protocol v3\n- Snapshot: " + snapshot.snapshotId + "\n- Parent: " + snapshot.parentSnapshotId + "\n- Scope: " + scope + "\n- Export: " + snapshot.exportType + "\n- Read `" + manifestName + "`. Delta indexes contain only changed/new/moved files; apply deletions and moves from PROJECT_DELTA.json to the exact parent snapshot. Removed paths may have left the selected scope, not necessarily been deleted from disk.\n- Hashes describe raw project bytes, not redacted or truncated output. Receipt summaries are historical hints, not proof of current migration state.\n- Secret detection is heuristic; review every output before sharing.\n", new UTF8Encoding(false));
+            if (settings.ScanSecrets && DumperContextTools.Findings.findings.Count > 0)
+            {
+                File.WriteAllText(Path.Combine(outputDirectory, "SECRET_SCAN.json"), JsonUtility.ToJson(DumperContextTools.Findings, true), new UTF8Encoding(false));
+                result.WrittenFiles.Add("SECRET_SCAN.json");
+                log?.Invoke("Potential secret findings: " + DumperContextTools.Findings.findings.Count + ". Review SECRET_SCAN.json and all output files before sharing.");
+            }
             if (settings.ExportOverview)
             {
                 log?.Invoke("Exporting Project Overview");
@@ -104,10 +140,44 @@ namespace UnityProjectDumper.Editor
                 result.WrittenFiles.Remove("00_PROJECT_OVERVIEW.md");
             }
 
+            // Reject files modified during export; filesystem additions after discovery are not atomic.
+            DumperSnapshots.Verify(projectRoot, snapshot);
+            File.Delete(incomplete);
+            try { DumperSnapshots.Commit(projectRoot, snapshot); }
+            catch { File.WriteAllText(incomplete, "Snapshot baseline commit failed. Do not use this export; retry."); throw; }
             log?.Invoke("Markdown export complete: " + outputDirectory);
             return result;
         }
 
+        internal static string ExactDeltaSummary(ProjectMarkdownExporterSettings settings)
+        {
+            settings.EnsureDefaults(); NormalizeSettings(settings);
+            string root = GetProjectRoot(), scope = DumperSnapshots.Scope(settings);
+            var baseline = DumperSnapshots.Load(root, scope, settings.ParentSnapshotId);
+            if (baseline == null) throw new InvalidOperationException("No matching baseline. Export Full Snapshot first.");
+            var groups = settings.Groups.Where(g => g != null && g.Enabled).ToList();
+            var discovered = DiscoverFiles(root, settings, groups, null);
+            var selected = DumperContextTools.Select(root, discovered.Select(f => f.RelativePath), settings);
+            var now = DumperSnapshots.Capture(root, scope, selected, baseline, true, false);
+            var changes = DumperSnapshots.Compare(baseline, now);
+            return "Parent: " + baseline.snapshotId + "\nAdded: " + changes.Count(c => c.kind == "added") + " / Modified: " + changes.Count(c => c.kind == "modified") + " / Removed from scope: " + changes.Count(c => c.kind == "deleted") + " / Moved: " + changes.Count(c => c.kind == "moved") + "\nCalculated from disk; rechecked during actual export.";
+        }
+        internal static string PreviewSecrets(ProjectMarkdownExporterSettings settings, IEnumerable<string> paths)
+        {
+            string root = GetProjectRoot(); var list = paths.ToArray(); int flagged = 0, hits = 0, skipped = 0;
+            for (int i = 0; i < list.Length; i++)
+            {
+                string path = list[i];
+                if (i % 64 == 0 && EditorUtility.DisplayCancelableProgressBar("Project Dumper", "Scanning potential secrets", (float)i / Math.Max(1, list.Length))) throw new OperationCanceledException("Secret scan cancelled.");
+                if (DumperContextTools.SensitivePath(path)) { flagged++; continue; }
+                if (!IsKnownTextExtension(Path.GetExtension(path).ToLowerInvariant())) continue;
+                string absolute = Path.Combine(root,path);
+                if (!File.Exists(absolute) || new FileInfo(absolute).Length > 16L * 1024 * 1024) { skipped++; continue; }
+                if (!TryReadText(absolute, out var text, out var error)) { skipped++; continue; }
+                DumperContextTools.Redact(text, out int n); if (n > 0) { flagged++; hits += n; }
+            }
+            return "Potential sensitive files: " + flagged + " / value matches: " + hits + " / skipped large or unreadable text: " + skipped + ". Heuristic raw-text preview only; generated JSON is scanned during export. Review all outputs.";
+        }
         public sealed class PreviewGroup
         {
             public string Name, Mode, GroupKey;
@@ -136,7 +206,10 @@ namespace UnityProjectDumper.Editor
             var groups = settings.Groups.Where(g => g != null && g.Enabled).ToList();
             if (groups.Count == 0 && !settings.ExportAssetIndex)
                 throw new InvalidOperationException("Select at least one content group or enable the asset index.");
-            var files = DiscoverFiles(GetProjectRoot(), settings, groups, result.Warnings.Add);
+            var files = DiscoverFiles(GetProjectRoot(), settings, groups, result.Warnings.Add, false);
+            var selected = DumperContextTools.Select(GetProjectRoot(), files.Select(f => f.RelativePath), settings);
+            files = files.Where(f => selected.Contains(f.RelativePath)).ToList();
+            if (settings.DeltaExport) result.Warnings.Add("Delta preview shows the scoped inventory. Exact changes are calculated by SHA-256 during export; output is smaller or equal except service files.");
             result.IndexedPaths = files.Select(f => f.RelativePath).OrderBy(p => p).ToList();
             // Heuristic only: generated JSON, metadata and Unicode can change the final size.
             result.AssetCount = files.Count(f => f.IsAssetDatabasePath);
@@ -178,7 +251,7 @@ namespace UnityProjectDumper.Editor
                 ? Math.Min(Math.Max(1, result.AssetCount), Mathf.Clamp(settings.AssetIndexTargetCount, 1, 1000))
                 : (int)Math.Min(Math.Max(1, result.AssetCount), Math.Max(1, Math.Ceiling((double)result.AssetBytes / (Mathf.Clamp(settings.AssetIndexTargetKiB, 16, 65536) * 1024L))));
             result.IndexParts = Math.Min(Math.Max(1, result.IndexedPaths.Count), Mathf.Clamp(settings.ProjectIndexTargetCount, 1, 1000));
-            result.EstimatedFiles = 1 + result.AssetParts + result.IndexParts + result.Groups.Sum(g => g.EstimatedParts);
+            result.EstimatedFiles = 2 + result.AssetParts + result.IndexParts + result.Groups.Sum(g => g.EstimatedParts) + (settings.SemanticIndexes ? 8 : 0);
         }
 
         internal static int EstimateParts(ProjectMarkdownExportGroup group, ProjectMarkdownExporterSettings settings, int count, long bytes)
@@ -210,15 +283,19 @@ namespace UnityProjectDumper.Editor
                 if (string.IsNullOrWhiteSpace(group.OutputFileName))
                     group.OutputFileName = MakeSafeFileName(group.DisplayName) + ".md";
 
+                if (group.OutputFileName != Path.GetFileName(group.OutputFileName) || group.OutputFileName.Contains("\\") || group.OutputFileName.Contains(":") || group.OutputFileName == "." || group.OutputFileName == "..") throw new ArgumentException("Invalid group output filename: " + group.OutputFileName);
                 if (!group.OutputFileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
                     group.OutputFileName += ".md";
 
+                if (group.OutputFileName.Equals("PROJECT_CONTEXT.md", StringComparison.OrdinalIgnoreCase) || group.OutputFileName.StartsWith("00_PROJECT_OVERVIEW", StringComparison.OrdinalIgnoreCase) || group.OutputFileName.StartsWith("00_ASSET_INDEX", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Reserved group output name: " + group.OutputFileName);
                 group.RootFolders = NormalizeList(group.RootFolders, false);
                 group.ExcludedFolders = NormalizeList(group.ExcludedFolders, false);
                 group.Extensions = NormalizeList(group.Extensions, true);
                 group.IncludePathContains = NormalizeList(group.IncludePathContains, false);
                 group.ExcludePathContains = NormalizeList(group.ExcludePathContains, false);
             }
+            var names = settings.Groups.Where(g => g != null && g.Enabled).Select(g => Path.GetFileNameWithoutExtension(g.OutputFileName)).ToArray();
+            if (names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Length || names.Any(a => names.Any(b => a != b && a.StartsWith(b + "_part", StringComparison.OrdinalIgnoreCase)))) throw new ArgumentException("Group output names must be distinct, including numbered parts.");
         }
 
         private static List<string> NormalizeList(List<string> values, bool extensions)
@@ -258,6 +335,8 @@ namespace UnityProjectDumper.Editor
                 ? "Export_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture)
                 : "Export";
 
+            if (rootFolder.Split('/').Any(x => x == ".." || x == ".") || rootFolder.Contains(":")) throw new ArgumentException("Output must be a safe project-relative folder outside Assets, Packages and ProjectSettings.");
+            if (new[] { "Assets", "Packages", "ProjectSettings", "Library" }.Any(r => rootFolder.Equals(r, StringComparison.OrdinalIgnoreCase) || rootFolder.StartsWith(r + "/", StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("Output must be outside project source roots and Library.");
             return Path.Combine(projectRoot, rootFolder, folderName);
         }
 
@@ -265,7 +344,7 @@ namespace UnityProjectDumper.Editor
             string projectRoot,
             ProjectMarkdownExporterSettings settings,
             IReadOnlyList<ProjectMarkdownExportGroup> enabledGroups,
-            Action<string> log)
+            Action<string> log, bool strict = true)
         {
             List<FileRecord> files = new List<FileRecord>();
             var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -296,6 +375,7 @@ namespace UnityProjectDumper.Editor
                 }
                 catch (Exception exception)
                 {
+                    if (strict) throw new IOException("Discovery failed: " + discoveryRoot, exception);
                     log?.Invoke("Failed to enumerate " + discoveryRoot + ": " + exception.Message);
                     continue;
                 }
@@ -392,9 +472,9 @@ namespace UnityProjectDumper.Editor
                 FileInfo fileInfo = new FileInfo(absolutePath);
                 record.SizeBytes = fileInfo.Exists ? fileInfo.Length : 0;
             }
-            catch
+            catch (Exception ex)
             {
-                return;
+                throw new IOException("Cannot read file metadata: " + relativePath, ex);
             }
 
             PopulateAssetDatabaseInfo(record, settings);
@@ -542,6 +622,12 @@ namespace UnityProjectDumper.Editor
                     writer.AppendLine("## " + EscapeMarkdownHeading(file.RelativePath));
                     AppendFileMetadata(writer, file, settings);
 
+                    if (settings.ScanSecrets && DumperContextTools.SensitivePath(file.RelativePath))
+                    {
+                        DumperContextTools.RecordSensitive(file.RelativePath, settings.RedactSecrets);
+                        Debug.LogWarning("[Project Dumper] Sensitive file: " + file.RelativePath);
+                        if (settings.RedactSecrets) { writer.AppendLine("> Content omitted by sensitive-file policy; raw fingerprint retained."); continue; }
+                    }
                     switch (group.ContentMode)
                     {
                         case ProjectMarkdownContentMode.IndexOnly:
@@ -559,7 +645,7 @@ namespace UnityProjectDumper.Editor
 
                         case ProjectMarkdownContentMode.PrefabSummaryAndYaml:
                             AppendPrefabOrSceneSummary(writer, file, settings);
-                            if (group.IncludeRawText)
+                            if (group.IncludeRawText && !settings.CompactHierarchy)
                                 AppendRawFile(writer, file, GuessFenceLanguage(file.Extension), settings.MaxCharactersPerSourceFile, settings);
                             break;
 
@@ -621,6 +707,7 @@ namespace UnityProjectDumper.Editor
                 return;
             }
 
+            text = DumperContextTools.Protect(text, settings, file.RelativePath);
             bool truncated = text.Length > maxCharacters;
             if (truncated)
                 text = text.Substring(0, maxCharacters);
@@ -711,7 +798,7 @@ namespace UnityProjectDumper.Editor
 
                 try
                 {
-                    string json = EditorJsonUtility.ToJson(unityObject, true);
+                    string json = DumperContextTools.Protect(EditorJsonUtility.ToJson(unityObject, true), settings, file.RelativePath);
                     if (!string.IsNullOrWhiteSpace(json))
                     {
                         bool truncated = json.Length > settings.MaxCharactersPerSourceFile;
@@ -753,12 +840,32 @@ namespace UnityProjectDumper.Editor
             if (string.Equals(file.Extension, ".prefab", StringComparison.OrdinalIgnoreCase))
             {
                 AppendPrefabSummary(writer, file);
+                if (settings.CompactHierarchy)
+                {
+                    var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(file.RelativePath);
+                    if (prefab != null)
+                    {
+                        writer.AppendLine("#### Hierarchy and components");
+                        var ts = prefab.GetComponentsInChildren<Transform>(true);
+                        foreach (var t in ts.Take(Mathf.Clamp(settings.HierarchyLimit, 1, 20000)))
+                        {
+                            var parts = new List<string>(); for (var cur = t; cur != null; cur = cur.parent) { parts.Add(cur.name); if (cur == prefab.transform) break; } parts.Reverse();
+                            writer.AppendLine("- " + EscapeMarkdownText(string.Join("/", parts)) + " : " + string.Join(", ", t.GetComponents<Component>().Select(c => c == null ? "[missing]" : c.GetType().FullName)));
+                        }
+                        if (ts.Length > settings.HierarchyLimit) writer.AppendLine("> Hierarchy truncated.");
+                    }
+                }
                 return;
             }
 
             if (string.Equals(file.Extension, ".unity", StringComparison.OrdinalIgnoreCase))
             {
                 AppendSceneSummary(writer, file);
+                if (settings.CompactHierarchy && TryReadText(file.AbsolutePath, out var yaml, out var error))
+                {
+                    writer.AppendLine("#### Local YAML hierarchy (nested prefab instances may be unresolved)");
+                    writer.AppendLine("`​``text"); writer.AppendLine(EscapeCodeFenceContent(DumperContextTools.Protect(DumperContextTools.SceneHierarchy(yaml, Mathf.Clamp(settings.HierarchyLimit, 1, 20000)), settings, file.RelativePath))); writer.AppendLine("`​``");
+                }
             }
         }
 
@@ -845,7 +952,7 @@ namespace UnityProjectDumper.Editor
             writer.AppendLine("| Build Index | " + (buildIndex >= 0 ? buildIndex.ToString(CultureInfo.InvariantCulture) : Unknown) + " |");
             writer.AppendLine("| Enabled In Build | `" + enabledInBuild + "` |");
             writer.AppendLine();
-            writer.AppendLine("> Scene contents are exported as YAML below. The exporter does not open scenes automatically, so it does not dirty the current editor scene state.");
+            writer.AppendLine("> Scene contents may be exported as YAML or a compact local hierarchy. The exporter does not open scenes automatically.");
             writer.AppendLine();
         }
 
@@ -921,8 +1028,7 @@ namespace UnityProjectDumper.Editor
                 writer.AppendLine("| Platform | `" + EscapeTableCell(Application.platform.ToString()) + "` |");
                 writer.AppendLine("| Active Build Target | `" + EscapeTableCell(EditorUserBuildSettings.activeBuildTarget.ToString()) + "` |");
                 writer.AppendLine("| Selected Build Target Group | `" + EscapeTableCell(EditorUserBuildSettings.selectedBuildTargetGroup.ToString()) + "` |");
-                writer.AppendLine("| Project Root | `" + EscapeTableCell(GetProjectRoot()) + "` |");
-                writer.AppendLine("| Output Directory | `" + EscapeTableCell(result.OutputDirectory) + "` |");
+                writer.AppendLine("| Project Root | (local path omitted) |");
                 writer.AppendLine();
 
                 AppendPlayerSettingsSummary(writer);
@@ -1409,22 +1515,28 @@ namespace UnityProjectDumper.Editor
                 long remaining = sizes.Sum() + Encoding.UTF8.GetByteCount(intro);
                 int parts = _mode == 1 ? Math.Min(_targetCount, Math.Max(1, sections.Count)) : int.MaxValue;
                 int index = 0;
-                var outputs = new List<string>();
+                int outputCount = 0;
                 do
                 {
-                    var part = new StringBuilder(outputs.Count == 0 ? intro : "# " + _title + " — continued\n\n");
+                    var part = new StringBuilder(outputCount == 0 ? intro : "# " + _title + " — continued\n\n");
                     long bytes = Encoding.UTF8.GetByteCount(part.ToString());
-                    long target = _mode == 1 ? (long)Math.Ceiling((double)remaining / Math.Max(1, parts - outputs.Count)) : _targetBytes;
+                    long target = _mode == 1 ? (long)Math.Ceiling((double)remaining / Math.Max(1, parts - outputCount)) : _targetBytes;
                     int start = index;
                     while (index < sections.Count)
                     {
-                        if (index > start && (_mode == 1 ? sections.Count - index <= parts - outputs.Count - 1 || (bytes + sizes[index] > target && parts - outputs.Count > 1) : bytes + sizes[index] > target)) break;
+                        if (index > start && (_mode == 1 ? sections.Count - index <= parts - outputCount - 1 || (bytes + sizes[index] > target && parts - outputCount > 1) : bytes + sizes[index] > target)) break;
                         part.Append(sections[index]); bytes += sizes[index++];
                     }
                     remaining -= bytes;
-                    outputs.Add(part.ToString());
+                    outputCount++;
+                    WriteFile(BuildPartFileName(_baseFileName, outputCount), part.ToString());
                 } while (index < sections.Count);
-                for (int i = 0; i < outputs.Count; i++) WriteFile(outputs.Count == 1 ? _baseFileName : BuildPartFileName(_baseFileName, i + 1), outputs[i]);
+                if (outputCount == 1)
+                {
+                    string numbered = BuildPartFileName(_baseFileName, 1);
+                    File.Move(Path.Combine(_outputDirectory, numbered), Path.Combine(_outputDirectory, _baseFileName));
+                    WrittenFiles.Remove(numbered); WrittenFiles.Add(_baseFileName);
+                }
                 _sections.Clear();
             }
 

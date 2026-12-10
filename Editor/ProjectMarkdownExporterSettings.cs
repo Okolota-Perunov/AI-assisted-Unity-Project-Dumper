@@ -54,6 +54,22 @@ namespace UnityProjectDumper.Editor
         public const string ExportProfileVersion = "project-markdown-export-profile-v2";
         public const string OutputPackingVersion = "single-file-per-group-v1";
 
+        [Header("Snapshot and context")]
+        [HideInInspector] public bool DeltaExport;
+        [HideInInspector] public string ParentSnapshotId = "";
+        [HideInInspector] public bool TargetedExport;
+        [HideInInspector] public string TargetPaths = "";
+        [HideInInspector] public bool IncludeAssetDependencies = true;
+        [HideInInspector] public bool IncludeCSharpNameHints = false;
+        [HideInInspector] public bool IncludeReverseDependencies = false;
+        [HideInInspector] public int DependencyDepth = 2;
+        [HideInInspector] public bool SemanticIndexes = false;
+        [HideInInspector] public bool IncludeMigrationReceipts = true;
+        [HideInInspector] public bool ScanSecrets = true;
+        [HideInInspector] public bool RedactSecrets = true;
+        [HideInInspector] public bool CompactHierarchy = false;
+        [HideInInspector] public int HierarchyLimit = 2000;
+
         [Header("Output")]
         public string OutputRootFolder = "_ProjectMarkdownExports";
         public bool AddTimestampToOutputFolder = true;

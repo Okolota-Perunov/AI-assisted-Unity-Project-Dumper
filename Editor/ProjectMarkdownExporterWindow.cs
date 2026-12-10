@@ -176,6 +176,30 @@ namespace UnityProjectDumper.Editor
             int profile = EditorGUILayout.Popup("Export profile", _profile, Profiles);
             if (profile != _profile) { if (profile < 3) ApplyProfile(profile); else _profile = 3; }
             EditorGUILayout.Space();
+            EditorGUILayout.LabelField("Snapshot and context", EditorStyles.boldLabel);
+            EditorGUI.BeginChangeCheck();
+            _settings.DeltaExport = EditorGUILayout.Popup("Export mode", _settings.DeltaExport ? 1 : 0, new[]{"Full Snapshot", "Incremental / Delta"}) == 1;
+            if (_settings.DeltaExport) _settings.ParentSnapshotId = EditorGUILayout.DelayedTextField("Parent ID (blank = latest)", _settings.ParentSnapshotId);
+            _settings.TargetedExport = EditorGUILayout.ToggleLeft("Targeted export (within selected content scope)", _settings.TargetedExport);
+            if (_settings.TargetedExport)
+            {
+                _settings.TargetPaths = EditorGUILayout.DelayedTextField("Paths (; separated)", _settings.TargetPaths);
+                _settings.IncludeAssetDependencies = EditorGUILayout.ToggleLeft("Unity asset dependencies", _settings.IncludeAssetDependencies);
+                _settings.IncludeCSharpNameHints = EditorGUILayout.ToggleLeft("C# filename reference hints (heuristic)", _settings.IncludeCSharpNameHints);
+                _settings.IncludeReverseDependencies = EditorGUILayout.ToggleLeft("Reverse dependencies (slower)", _settings.IncludeReverseDependencies);
+                _settings.DependencyDepth = Mathf.Clamp(EditorGUILayout.DelayedIntField("Dependency depth", _settings.DependencyDepth), 0, 8);
+            }
+            _settings.SemanticIndexes = EditorGUILayout.ToggleLeft("Semantic indexes (+8 JSON files)", _settings.SemanticIndexes);
+            _settings.CompactHierarchy = EditorGUILayout.ToggleLeft("Compact prefab/scene hierarchy instead of full YAML", _settings.CompactHierarchy);
+            if (_settings.CompactHierarchy) _settings.HierarchyLimit = Mathf.Clamp(EditorGUILayout.DelayedIntField("Hierarchy row limit per asset", _settings.HierarchyLimit), 1, 20000);
+            _settings.IncludeMigrationReceipts = EditorGUILayout.ToggleLeft("Include matching local migration receipts", _settings.IncludeMigrationReceipts);
+            _settings.ScanSecrets = EditorGUILayout.ToggleLeft("Scan selected text for potential secrets", _settings.ScanSecrets);
+            if (_settings.ScanSecrets) _settings.RedactSecrets = EditorGUILayout.ToggleLeft("Mask detected values / omit sensitive config content", _settings.RedactSecrets);
+            if (EditorGUI.EndChangeCheck()) { _profile = 3; QueueScan(); }
+            if (_settings.DeltaExport) EditorGUILayout.HelpBox("Requires a Full Snapshot with the same profile. Baseline is stored in Library; output is changed content + delta manifest. Preview shows scoped inventory, exact diff computed on Export.", MessageType.Info);
+            if (!_settings.ScanSecrets || !_settings.RedactSecrets) EditorGUILayout.HelpBox("Sensitive source text may be exported unmasked. Review before sharing.", MessageType.Warning);
+            if (GUILayout.Button("Open local snapshot folder")) { string dir = DumperSnapshots.Root(Directory.GetParent(Application.dataPath).FullName); Directory.CreateDirectory(dir); EditorUtility.RevealInFinder(dir); }
+            EditorGUILayout.Space();
             EditorGUILayout.LabelField("Content to export", EditorStyles.boldLabel);
             foreach (var group in _settings.Groups.Where(g => g != null)) DrawGroup(group);
             EditorGUI.BeginChangeCheck();
@@ -231,7 +255,7 @@ namespace UnityProjectDumper.Editor
             {
                 int index = _settings.Groups.IndexOf(group);
                 foreach (var g in copy.Groups.Where(g => g != null)) g.Enabled = false;
-                var target = copy.Groups[index]; target.Enabled = true; copy.ExportAssetIndex = false;
+                var target = copy.Groups[index]; target.Enabled = true; copy.ExportAssetIndex = false; copy.TargetedExport = false; copy.DeltaExport = false;
                 var defaults = ProjectMarkdownExporterSettings.CreateDefaultGroups().FirstOrDefault(g => g.OutputFileName == group.OutputFileName);
                 target.RootFolders = defaults == null ? new List<string>{"Assets", "Packages", "ProjectSettings"} : new List<string>(defaults.RootFolders);
                 target.ExplicitFolderSelection = false;
@@ -336,6 +360,18 @@ namespace UnityProjectDumper.Editor
             if (_preview == null) return;
             EditorGUILayout.LabelField("Export preview", EditorStyles.boldLabel);
             EditorGUILayout.LabelField("Unique indexed files", _preview.IndexedPaths.Count.ToString());
+            if (_settings.DeltaExport && GUILayout.Button("Calculate exact delta (hash disk files)"))
+            {
+                try { _lastLog = ProjectMarkdownExporter.ExactDeltaSummary(_settings); }
+                catch (Exception e) { _lastLog = e.Message; }
+                finally { EditorUtility.ClearProgressBar(); }
+            }
+            if (_settings.ScanSecrets && GUILayout.Button("Scan preview paths for secrets"))
+            {
+                try { _lastLog = ProjectMarkdownExporter.PreviewSecrets(_settings, _preview.IndexedPaths); }
+                catch (Exception e) { _lastLog = e.Message; }
+                finally { EditorUtility.ClearProgressBar(); }
+            }
             EditorGUILayout.LabelField("Estimated output", "~" + Size(_preview.EstimatedBytes) + " / ~" + _preview.EstimatedFiles + " files");
             EditorGUILayout.HelpBox("Approximation, not a size guarantee. Generated JSON, YAML summaries, encoding and chunk boundaries affect the result. Source sizes are measured; output sizes are estimated. Refresh after project changes.", MessageType.Info);
             foreach (var group in _preview.Groups)
@@ -345,6 +381,9 @@ namespace UnityProjectDumper.Editor
             }
             EditorGUILayout.LabelField("Project context (including optional overview)", "1 MD");
             EditorGUILayout.LabelField("Project index", _preview.IndexParts + " JSON");
+            EditorGUILayout.LabelField(_settings.DeltaExport ? "PROJECT_DELTA.json" : "SNAPSHOT_INFO.json", "1 JSON");
+            if (_settings.SemanticIndexes) EditorGUILayout.LabelField("Semantic indexes", "8 JSON");
+            if (_settings.ScanSecrets) EditorGUILayout.LabelField("Secret scan (if findings)", "+1 JSON");
             if (_settings.ExportAssetIndex) EditorGUILayout.LabelField("Asset index", "~" + _preview.AssetParts + " MD / ~" + Size(_preview.AssetBytes));
             foreach (var warning in _preview.Warnings) EditorGUILayout.HelpBox(warning, MessageType.Warning);
             _showPaths = EditorGUILayout.Foldout(_showPaths, "Inspect included paths", true);
@@ -372,14 +411,14 @@ namespace UnityProjectDumper.Editor
         }
         private void RunExport()
         {
-            if (!EditorUtility.DisplayDialog("Export context", "Export selected project content? Files may contain confidential information. Preview is an estimate and project files may have changed.", "Export", "Cancel")) return;
+            if (!EditorUtility.DisplayDialog("Export context", "Export selected project content? Files may contain confidential information even with masking enabled. Preview is an estimate and project files may have changed.", "Export", "Cancel")) return;
             try
             {
                 EditorUtility.DisplayProgressBar("Project Dumper", "Exporting context...", .5f);
                 var result = ProjectMarkdownExporter.Export(_settings, message => Debug.Log("[Project Dumper] " + message));
                 _lastOutputDirectory = result.OutputDirectory;
                 long bytes = result.WrittenFiles.Select(f => new FileInfo(Path.Combine(result.OutputDirectory, f))).Where(f => f.Exists).Sum(f => f.Length);
-                _lastLog = "Export complete: " + result.WrittenFiles.Count + " files, " + Size(bytes) + "\n" + result.OutputDirectory;
+                _lastLog = "Export complete: " + result.WrittenFiles.Count + " files, " + Size(bytes) + "\nSnapshot: " + result.SnapshotId + (_settings.DeltaExport ? "\nAdded: " + result.Added + " / Modified: " + result.Modified + " / Deleted or out of scope: " + result.Deleted + " / Moved: " + result.Moved : "") + "\n" + result.OutputDirectory;
                 _preview = null;
             }
             catch (Exception e) { _lastLog = e.Message; Debug.LogException(e); }

@@ -1,3 +1,11 @@
+# Changelog
+
+## 1.0.0-rc.1
+- Scoped snapshots and exact hash delta export; meta/GUID moves, explicit parent, local receipt summaries.
+- Targeted dependency filtering, optional semantic indexes and compact hierarchies.
+- Heuristic secret preview/masking, sensitive-config omission, findings report.
+- Non-overwriting exports, incomplete marker, final fingerprint verification, lower peak output packing memory and QA checks.
+
 ## 0.6.0
 - Per-category output splitting by target count or UTF-8 size, with cached estimates and intact source sections.
 

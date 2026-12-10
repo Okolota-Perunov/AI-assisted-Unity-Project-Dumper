@@ -18,7 +18,7 @@ namespace UnityProjectDumper.Editor
     /// </summary>
     internal static class ProjectMigrationAiIndexExporter
     {
-        public const string GeneratorVersion = "unity-project-index-v2";
+        public const string GeneratorVersion = "unity-project-index-v3-compatible";
         public const string IndexFileName = "PROJECT_INDEX.json";
         public const string MigratorContextFileName = "PROJECT_CONTEXT.md";
 
@@ -50,7 +50,7 @@ namespace UnityProjectDumper.Editor
             string projectRoot,
             string outputDirectory,
             IReadOnlyList<string> discoveredProjectPaths,
-            ICollection<string> writtenFiles, int targetCount)
+            ICollection<string> writtenFiles, int targetCount, ProjectMarkdownExporterSettings settings, DumperSnapshots.Snapshot snapshot)
         {
             if (string.IsNullOrWhiteSpace(projectRoot))
                 throw new ArgumentException("Project root is required.", nameof(projectRoot));
@@ -68,15 +68,29 @@ namespace UnityProjectDumper.Editor
 
             int parts = Math.Min(Mathf.Clamp(targetCount, 1, 1000), Math.Max(1, paths.Length));
             var names = new List<string>();
+            var fingerprints = snapshot.files.ToDictionary(f => f.path, StringComparer.Ordinal);
+            var semantic = settings.SemanticIndexes ? new ProjectIndexDocument() : null;
             for (int i = 0; i < parts; i++)
             {
                 int start = (int)((long)i * paths.Length / parts);
                 int end = (int)((long)(i + 1) * paths.Length / parts);
-                var index = BuildIndex(projectRoot, paths.Skip(start).Take(end - start).ToArray());
+                var index = BuildIndex(projectRoot, paths.Skip(start).Take(end - start).ToArray(), fingerprints, settings);
+                index.snapshotId = snapshot.snapshotId; index.parentSnapshotId = snapshot.parentSnapshotId; index.exportType = snapshot.exportType;
+                if (semantic != null) { semantic.files.AddRange(index.files); semantic.csharp.AddRange(index.csharp); semantic.prefabs.AddRange(index.prefabs); semantic.scenes.AddRange(index.scenes); semantic.scriptableObjects.AddRange(index.scriptableObjects); semantic.assets.AddRange(index.assets); }
                 string name = parts == 1 ? IndexFileName : $"PROJECT_INDEX_part{i + 1:000}.json";
                 File.WriteAllText(Path.Combine(outputDirectory, name), JsonUtility.ToJson(index, true), new UTF8Encoding(false));
                 AddWrittenFile(writtenFiles, name);
                 names.Add(name);
+            }
+            if (semantic != null)
+            {
+                WriteSemantic(outputDirectory, "FILE_INDEX.json", new FileDocument { files = semantic.files }, writtenFiles);
+                WriteSemantic(outputDirectory, "TYPE_INDEX.json", new TypeDocument { csharp = semantic.csharp }, writtenFiles);
+                WriteSemantic(outputDirectory, "PREFAB_INDEX.json", new PrefabDocument { prefabs = semantic.prefabs }, writtenFiles);
+                WriteSemantic(outputDirectory, "SCENE_INDEX.json", new SceneDocument { scenes = semantic.scenes }, writtenFiles);
+                WriteSemantic(outputDirectory, "SCRIPTABLE_OBJECT_INDEX.json", new ScriptableDocument { scriptableObjects = semantic.scriptableObjects }, writtenFiles);
+                WriteSemantic(outputDirectory, "ASSEMBLY_INDEX.json", new FileDocument { files = semantic.files.Where(f => f.path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase) || f.path.EndsWith(".asmref", StringComparison.OrdinalIgnoreCase) || f.path.EndsWith(".rsp", StringComparison.OrdinalIgnoreCase) || f.path == "Packages/manifest.json" || f.path == "Packages/packages-lock.json").ToList() }, writtenFiles);
+                WriteSemantic(outputDirectory, "OTHER_ASSET_INDEX.json", new AssetDocument { assets = semantic.assets }, writtenFiles);
             }
             string context = BuildMigratorContext(projectRoot, paths, null);
             context = context.Replace("- Index: `PROJECT_INDEX.json` (schema 2)",
@@ -86,7 +100,18 @@ namespace UnityProjectDumper.Editor
             AddWrittenFile(writtenFiles, MigratorContextFileName);
         }
 
-        private static ProjectIndexDocument BuildIndex(string projectRoot, IReadOnlyList<string> paths)
+        private static void WriteSemantic(string dir, string name, object value, ICollection<string> writtenFiles)
+        {
+            File.WriteAllText(Path.Combine(dir, name), JsonUtility.ToJson(value, true), new UTF8Encoding(false)); AddWrittenFile(writtenFiles, name);
+        }
+        [Serializable] private sealed class FileDocument { public List<FileFingerprint> files; }
+        [Serializable] private sealed class TypeDocument { public List<CSharpFileIndex> csharp; }
+        [Serializable] private sealed class PrefabDocument { public List<PrefabIndex> prefabs; }
+        [Serializable] private sealed class SceneDocument { public List<SceneIndex> scenes; }
+        [Serializable] private sealed class ScriptableDocument { public List<ScriptableObjectIndex> scriptableObjects; }
+        [Serializable] private sealed class AssetDocument { public List<AssetIndex> assets; }
+
+        private static ProjectIndexDocument BuildIndex(string projectRoot, IReadOnlyList<string> paths, Dictionary<string, DumperSnapshots.Fingerprint> fingerprints, ProjectMarkdownExporterSettings settings)
         {
             var index = new ProjectIndexDocument
             {
@@ -104,10 +129,9 @@ namespace UnityProjectDumper.Editor
             {
                 string path = paths[i];
                 string extension = Path.GetExtension(path).ToLowerInvariant();
-                var fingerprint = new FileFingerprint { path = path, sha256 = string.Empty };
-                index.files.Add(fingerprint);
-                try { fingerprint.sha256 = ComputeSha256(GetAbsolutePath(projectRoot, path)); }
-                catch (Exception exception) { AddWarning(index, path + ": hash unavailable: " + exception.Message); }
+                var f = fingerprints[path];
+                index.files.Add(new FileFingerprint { path = path, sha256 = f.sha256, guid = f.guid, metaSha256 = f.metaSha256, sizeBytes = f.sizeBytes });
+                if (settings.ScanSecrets && settings.RedactSecrets && DumperContextTools.SensitivePath(path)) continue;
 
                 try
                 {
@@ -478,6 +502,7 @@ namespace UnityProjectDumper.Editor
         private sealed class ProjectIndexDocument
         {
             public int schemaVersion;
+            public string snapshotId, parentSnapshotId, exportType;
             public List<FileFingerprint> files = new List<FileFingerprint>();
             public string generatorVersion;
             public string generatedUtc;
@@ -497,7 +522,8 @@ namespace UnityProjectDumper.Editor
         private sealed class FileFingerprint
         {
             public string path;
-            public string sha256;
+            public string sha256, guid, metaSha256;
+            public long sizeBytes;
         }
 
         [Serializable]
