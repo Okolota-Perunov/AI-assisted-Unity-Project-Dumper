@@ -10,3 +10,6 @@ For migrations, export migration-context.md from Refactor Migration separately. 
 
 ### Folder selection
 Expand a category to inspect recursive roots, remove roots or add a project folder. Auto-detect replaces the selection. Category totals deduplicate overlapping roots; removing a child root does not exclude it from an included parent. Full asset index may still include files outside selected categories. Preview refreshes after changes.
+
+### Service output (0.7.0)
+Asset index has independent count or soft UTF-8 size controls. Project index is split by path count into standalone schema 2 JSON documents; select 1 for the legacy filename. Read all parts for complete coverage. The optional overview is appended to PROJECT_CONTEXT.md. Preview sizes are estimates. Use a fresh output directory to avoid stale files.

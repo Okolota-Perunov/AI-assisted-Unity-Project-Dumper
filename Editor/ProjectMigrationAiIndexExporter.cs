@@ -50,7 +50,7 @@ namespace UnityProjectDumper.Editor
             string projectRoot,
             string outputDirectory,
             IReadOnlyList<string> discoveredProjectPaths,
-            ICollection<string> writtenFiles)
+            ICollection<string> writtenFiles, int targetCount)
         {
             if (string.IsNullOrWhiteSpace(projectRoot))
                 throw new ArgumentException("Project root is required.", nameof(projectRoot));
@@ -66,13 +66,23 @@ namespace UnityProjectDumper.Editor
                 .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
-            ProjectIndexDocument index = BuildIndex(projectRoot, paths);
-            string indexPath = Path.Combine(outputDirectory, IndexFileName);
-            File.WriteAllText(indexPath, JsonUtility.ToJson(index, true), new UTF8Encoding(false));
-            AddWrittenFile(writtenFiles, IndexFileName);
-
-            string contextPath = Path.Combine(outputDirectory, MigratorContextFileName);
-            File.WriteAllText(contextPath, BuildMigratorContext(projectRoot, paths, index), new UTF8Encoding(false));
+            int parts = Math.Min(Mathf.Clamp(targetCount, 1, 1000), Math.Max(1, paths.Length));
+            var names = new List<string>();
+            for (int i = 0; i < parts; i++)
+            {
+                int start = (int)((long)i * paths.Length / parts);
+                int end = (int)((long)(i + 1) * paths.Length / parts);
+                var index = BuildIndex(projectRoot, paths.Skip(start).Take(end - start).ToArray());
+                string name = parts == 1 ? IndexFileName : $"PROJECT_INDEX_part{i + 1:000}.json";
+                File.WriteAllText(Path.Combine(outputDirectory, name), JsonUtility.ToJson(index, true), new UTF8Encoding(false));
+                AddWrittenFile(writtenFiles, name);
+                names.Add(name);
+            }
+            string context = BuildMigratorContext(projectRoot, paths, null);
+            context = context.Replace("- Index: `PROJECT_INDEX.json` (schema 2)",
+                "- Index (schema 2): " + string.Join(", ", names.Select(n => "`" + n + "`")) +
+                "\n- Each JSON part is standalone; combine arrays across all parts. Summaries and warnings are local to each part.");
+            File.WriteAllText(Path.Combine(outputDirectory, MigratorContextFileName), context, new UTF8Encoding(false));
             AddWrittenFile(writtenFiles, MigratorContextFileName);
         }
 

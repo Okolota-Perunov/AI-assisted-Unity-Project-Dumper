@@ -182,7 +182,17 @@ namespace UnityProjectDumper.Editor
             _settings.ExportOverview = EditorGUILayout.ToggleLeft("Project overview", _settings.ExportOverview);
             _settings.ExportAssetIndex = EditorGUILayout.ToggleLeft("Full asset index (includes other discovered files)", _settings.ExportAssetIndex);
             if (EditorGUI.EndChangeCheck()) { _profile = 3; QueueScan(); }
-            EditorGUILayout.HelpBox("PROJECT_INDEX.json and PROJECT_CONTEXT.md are always included. Full asset index broadens discovery beyond selected groups.", MessageType.None);
+            EditorGUILayout.LabelField("Service output splitting", EditorStyles.boldLabel);
+            EditorGUI.BeginChangeCheck();
+            if (_settings.ExportAssetIndex)
+            {
+                _settings.AssetIndexSplitMode = EditorGUILayout.Popup("Asset index split by", Mathf.Clamp(_settings.AssetIndexSplitMode, 1, 2) - 1, new[] { "File count", "File size (KiB)" }) + 1;
+                if (_settings.AssetIndexSplitMode == 1) _settings.AssetIndexTargetCount = Mathf.Clamp(EditorGUILayout.DelayedIntField("Asset index target files", _settings.AssetIndexTargetCount), 1, 1000);
+                else _settings.AssetIndexTargetKiB = Mathf.Clamp(EditorGUILayout.DelayedIntField("Asset index target KiB", _settings.AssetIndexTargetKiB), 16, 65536);
+            }
+            _settings.ProjectIndexTargetCount = Mathf.Clamp(EditorGUILayout.DelayedIntField("Project index target JSON files", _settings.ProjectIndexTargetCount), 1, 1000);
+            if (EditorGUI.EndChangeCheck()) { _profile = 3; if (_preview != null) ProjectMarkdownExporter.RefreshServiceEstimate(_preview, _settings); }
+            EditorGUILayout.HelpBox("PROJECT_CONTEXT.md includes the optional overview. JSON index parts are standalone; use all parts. Full asset index broadens discovery beyond selected groups.", MessageType.None);
             _advanced = EditorGUILayout.Foldout(_advanced, "Advanced settings / reusable profiles", true);
             if (_advanced)
             {
@@ -333,6 +343,9 @@ namespace UnityProjectDumper.Editor
                 EditorGUILayout.LabelField(group.Name, EditorStyles.boldLabel);
                 EditorGUILayout.LabelField(group.Count + " inputs / " + Size(group.SourceBytes) + " on disk", "~" + Size(group.EstimatedBytes) + " / ~" + group.EstimatedParts + " MD");
             }
+            EditorGUILayout.LabelField("Project context (including optional overview)", "1 MD");
+            EditorGUILayout.LabelField("Project index", _preview.IndexParts + " JSON");
+            if (_settings.ExportAssetIndex) EditorGUILayout.LabelField("Asset index", "~" + _preview.AssetParts + " MD / ~" + Size(_preview.AssetBytes));
             foreach (var warning in _preview.Warnings) EditorGUILayout.HelpBox(warning, MessageType.Warning);
             _showPaths = EditorGUILayout.Foldout(_showPaths, "Inspect included paths", true);
             if (!_showPaths) return;

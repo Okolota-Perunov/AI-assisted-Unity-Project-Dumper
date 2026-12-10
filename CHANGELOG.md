@@ -24,3 +24,7 @@
 
 ## 0.1.0
 - Universal defaults, independent project context, SHA-256 index, smaller Markdown chunks, Editor-only UPM packaging.
+
+## 0.7.0
+- Independent asset index count/size and project JSON index count controls.
+- Merge optional overview into PROJECT_CONTEXT.md. JSON shards retain schema 2 and local summaries.

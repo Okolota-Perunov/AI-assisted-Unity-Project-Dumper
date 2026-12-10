@@ -91,12 +91,17 @@ namespace UnityProjectDumper.Editor
                 projectRoot,
                 outputDirectory,
                 allFiles.Select(file => file.RelativePath).ToArray(),
-                result.WrittenFiles);
+                result.WrittenFiles, settings.ProjectIndexTargetCount);
 
             if (settings.ExportOverview)
             {
                 log?.Invoke("Exporting Project Overview");
                 ExportOverview(outputDirectory, settings, allFiles, enabledGroups, result);
+                string overview = Path.Combine(outputDirectory, "00_PROJECT_OVERVIEW.md");
+                string context = Path.Combine(outputDirectory, "PROJECT_CONTEXT.md");
+                File.AppendAllText(context, "\n" + File.ReadAllText(overview), new UTF8Encoding(false));
+                File.Delete(overview);
+                result.WrittenFiles.Remove("00_PROJECT_OVERVIEW.md");
             }
 
             log?.Invoke("Markdown export complete: " + outputDirectory);
@@ -119,6 +124,8 @@ namespace UnityProjectDumper.Editor
             public List<string> Warnings = new List<string>();
             public long EstimatedBytes;
             public int EstimatedFiles;
+            public int AssetCount, AssetParts, IndexParts;
+            public long AssetBytes;
         }
 
         public static PreviewResult Preview(ProjectMarkdownExporterSettings settings)
@@ -132,8 +139,10 @@ namespace UnityProjectDumper.Editor
             var files = DiscoverFiles(GetProjectRoot(), settings, groups, result.Warnings.Add);
             result.IndexedPaths = files.Select(f => f.RelativePath).OrderBy(p => p).ToList();
             // Heuristic only: generated JSON, metadata and Unicode can change the final size.
-            result.EstimatedFiles = 2 + (settings.ExportOverview ? 1 : 0) + (settings.ExportAssetIndex ? 1 : 0);
-            result.EstimatedBytes = 4096 + files.Count * 700L;
+            result.AssetCount = files.Count(f => f.IsAssetDatabasePath);
+            result.AssetBytes = 1024 + files.Where(f => f.IsAssetDatabasePath).Sum(f => 100L + Encoding.UTF8.GetByteCount(f.RelativePath) + Encoding.UTF8.GetByteCount(f.Guid ?? "") + Encoding.UTF8.GetByteCount(f.AssetType ?? "") + Encoding.UTF8.GetByteCount(f.ImporterType ?? ""));
+            RefreshServiceEstimate(result, settings);
+            result.EstimatedBytes = 4096 + files.Count * 700L + (settings.ExportAssetIndex ? result.AssetBytes : 0);
             foreach (var group in groups)
             {
                 var row = new PreviewGroup { Name = group.DisplayName, Mode = group.ContentMode.ToString(), GroupKey = group.OutputFileName };
@@ -160,6 +169,16 @@ namespace UnityProjectDumper.Editor
                 result.EstimatedFiles += row.EstimatedParts;
             }
             return result;
+        }
+
+        internal static void RefreshServiceEstimate(PreviewResult result, ProjectMarkdownExporterSettings settings)
+        {
+            result.EstimatedFiles -= result.AssetParts + result.IndexParts;
+            result.AssetParts = !settings.ExportAssetIndex ? 0 : settings.AssetIndexSplitMode == 1
+                ? Math.Min(Math.Max(1, result.AssetCount), Mathf.Clamp(settings.AssetIndexTargetCount, 1, 1000))
+                : (int)Math.Min(Math.Max(1, result.AssetCount), Math.Max(1, Math.Ceiling((double)result.AssetBytes / (Mathf.Clamp(settings.AssetIndexTargetKiB, 16, 65536) * 1024L))));
+            result.IndexParts = Math.Min(Math.Max(1, result.IndexedPaths.Count), Mathf.Clamp(settings.ProjectIndexTargetCount, 1, 1000));
+            result.EstimatedFiles = 1 + result.AssetParts + result.IndexParts + result.Groups.Sum(g => g.EstimatedParts);
         }
 
         internal static int EstimateParts(ProjectMarkdownExportGroup group, ProjectMarkdownExporterSettings settings, int count, long bytes)
@@ -839,20 +858,48 @@ namespace UnityProjectDumper.Editor
 
             result.TotalAssetsIndexed = assets.Count;
 
-            using (MarkdownChunkWriter writer = new MarkdownChunkWriter(outputDirectory, "00_ASSET_INDEX.md", "Asset Index", settings.SplitLargeMarkdownFiles, settings.MaxCharactersPerOutputFile))
+            int count = Math.Min(Math.Max(1, assets.Count), Mathf.Clamp(settings.AssetIndexTargetCount, 1, 1000));
+            var batches = new List<List<FileRecord>>();
+            if (settings.AssetIndexSplitMode == 1)
             {
-                writer.AppendLine("Generated: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
-                writer.AppendLine("Unity: " + Application.unityVersion);
-                writer.AppendLine("Assets indexed: " + assets.Count);
-                writer.AppendLine();
-
-                AppendExtensionSummary(writer, assets, "Asset extension summary");
-                AppendAssetTypeSummary(writer, assets);
-                AppendFileTable(writer, assets, settings, "Assets", int.MaxValue);
-
-                writer.Flush();
-                result.WrittenFiles.AddRange(writer.WrittenFiles);
+                for (int i = 0; i < count; i++)
+                {
+                    int start = (int)((long)i * assets.Count / count);
+                    int end = (int)((long)(i + 1) * assets.Count / count);
+                    batches.Add(assets.GetRange(start, end - start));
+                }
             }
+            else
+            {
+                long limit = Mathf.Clamp(settings.AssetIndexTargetKiB, 16, 65536) * 1024L;
+                var batch = new List<FileRecord>(); long bytes = 1024;
+                foreach (var f in assets)
+                {
+                    long row = Encoding.UTF8.GetByteCount(AssetTableRow(f, settings)) + 2;
+                    if (batch.Count > 0 && bytes + row > limit) { batches.Add(batch); batch = new List<FileRecord>(); bytes = 1024; }
+                    batch.Add(f); bytes += row;
+                }
+                batches.Add(batch);
+            }
+            for (int i = 0; i < batches.Count; i++)
+            {
+                string name = batches.Count == 1 ? "00_ASSET_INDEX.md" : $"00_ASSET_INDEX_part{i + 1:000}.md";
+                using (var writer = new MarkdownChunkWriter(outputDirectory, name, "Asset Index", false, int.MaxValue))
+                {
+                    writer.AppendLine($"Part {i + 1}/{batches.Count}; total assets: {assets.Count}");
+                    if (i == 0) { AppendExtensionSummary(writer, assets, "Asset extension summary"); AppendAssetTypeSummary(writer, assets); }
+                    AppendFileTable(writer, batches[i], settings, "Assets", int.MaxValue);
+                    writer.Flush(); result.WrittenFiles.AddRange(writer.WrittenFiles);
+                }
+            }
+        }
+
+        private static string AssetTableRow(FileRecord file, ProjectMarkdownExporterSettings settings)
+        {
+            return "| `" + EscapeTableCell(file.RelativePath) + "` | `" + EscapeTableCell(file.Extension) + "` |" +
+                (settings.IncludeFileSize ? " " + FormatBytes(file.SizeBytes) + " |" : "") +
+                (settings.IncludeAssetGuid ? " `" + EscapeTableCell(file.Guid) + "` |" : "") +
+                " `" + EscapeTableCell(file.AssetType) + "` | `" + EscapeTableCell(file.ImporterType) + "` |";
         }
 
         private static void ExportOverview(
@@ -1026,13 +1073,7 @@ namespace UnityProjectDumper.Editor
             for (int i = 0; i < rows; i++)
             {
                 FileRecord file = files[i];
-                writer.Append("| `" + EscapeTableCell(file.RelativePath) + "` | `" + EscapeTableCell(file.Extension) + "` |");
-                if (settings.IncludeFileSize)
-                    writer.Append(" " + FormatBytes(file.SizeBytes) + " |");
-                if (settings.IncludeAssetGuid)
-                    writer.Append(" `" + EscapeTableCell(file.Guid) + "` |");
-                writer.Append(" `" + EscapeTableCell(file.AssetType) + "` | `" + EscapeTableCell(file.ImporterType) + "` |");
-                writer.AppendLine();
+                writer.AppendLine(AssetTableRow(file, settings));
             }
 
             if (files.Count > rows)

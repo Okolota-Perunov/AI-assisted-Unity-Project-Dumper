@@ -65,6 +65,10 @@ namespace UnityProjectDumper.Editor
         [Header("Global Includes")]
         public bool ExportOverview = true;
         public bool ExportAssetIndex = false;
+        [HideInInspector] public int AssetIndexSplitMode = 1;
+        [HideInInspector] public int AssetIndexTargetCount = 4;
+        [HideInInspector] public int AssetIndexTargetKiB = 256;
+        [HideInInspector] public int ProjectIndexTargetCount = 4;
         public bool IncludeAssetGuid = true;
         public bool IncludeAssetLabels = false;
         public bool IncludeImporterType = true;
